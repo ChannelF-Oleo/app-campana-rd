@@ -1,27 +1,13 @@
 import React, { useState, useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { db } from "../../firebase";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { doc, getDoc } from "firebase/firestore";
+import { auth, functions } from "../../firebase";
+import { httpsCallable } from "firebase/functions";
+import { signInWithEmailAndPassword } from "firebase/auth";
 import { GoogleMap, Marker, useLoadScript } from "@react-google-maps/api";
 import { useAnalytics } from "../../utils/analytics";
-import {
-  aplicarCambioUbicacion,
-  UBICACION_INICIAL,
-  limpiarUbicacion,
-  valorUbicacionFinal,
-  validarUbicacion,
-} from "../../data/ubicacionElectoral";
-import UbicacionElectoralFields from "../ui/UbicacionElectoralFields";
+import { useFormularioPersona, CamposPersona } from "../ui/FormularioPersona";
 import logo from "../../Felix/Inscribete.png";
-import {
-  PROVINCIA_FIJA,
-  MUNICIPIO_FIJO,
-  MAP_INITIAL_CENTER,
-  MAP_DEFAULT_ZOOM,
-  CEDULA_REGEX,
-  validarTelefono,
-} from "../../constants";
+import { MAP_INITIAL_CENTER, MAP_DEFAULT_ZOOM } from "../../constants";
 
 const googleMapsApiKey = process.env.REACT_APP_GOOGLE_MAPS_API_KEY;
 
@@ -43,23 +29,24 @@ function useQuery() {
   );
 }
 
-const validarCedula = (cedula) => CEDULA_REGEX.test(cedula);
-
-const functions = getFunctions();
 const registerSimpatizanteCallable = httpsCallable(functions, "registerSimpatizante");
-const searchVotanteCallable = httpsCallable(functions, "searchVotanteByCedula");
+const registerAppUserCallable = httpsCallable(functions, "registerAppUser");
 
+// Formulario público de inscripción (/registro), también usado por el enlace
+// de invitación de los multiplicadores (/registro?ref=<uid>).
+//
+// Siempre registra al simpatizante. Con el interruptor "Quiero una cuenta"
+// (o entrando con ?cuenta=1) además crea su usuario, con los mismos campos que
+// la consola de admin (FormularioPersona): correo opcional, foto obligatoria y
+// contraseña. Quién invitó (ref) lo valida el servidor, no el navegador.
 function PublicRegister() {
-  // Form field states
-  const [nombre, setNombre] = useState("");
-  const [apodo, setApodo] = useState("");
-  const [cedula, setCedula] = useState("");
-  const [telefono, setTelefono] = useState("");
+  const form = useFormularioPersona();
+  const queryParams = useQuery();
+  const referrerId = queryParams.get("ref");
+  const [crearCuenta, setCrearCuenta] = useState(queryParams.get("cuenta") === "1");
   const [aceptaTerminos, setAceptaTerminos] = useState(false);
 
-  // Estados de carga y búsqueda
   const [loading, setLoading] = useState(false);
-  const [isSearching, setIsSearching] = useState(false);
   // Geolocalización (GPS): estado de carga mientras se obtiene la posición.
   const [obteniendoUbicacion, setObteniendoUbicacion] = useState(false);
   // Soporte del navegador; si no existe, se oculta el botón de auto-ubicar.
@@ -68,15 +55,10 @@ function PublicRegister() {
 
   const { trackCampaignEvents } = useAnalytics();
 
-  const [selectedProvincia, setSelectedProvincia] = useState(PROVINCIA_FIJA);
-  const [selectedMunicipio, setSelectedMunicipio] = useState(MUNICIPIO_FIJO);
-  const [ubicacion, setUbicacion] = useState(UBICACION_INICIAL);
   const [coordinates, setCoordinates] = useState(initialCenter);
   const [notification, setNotification] = useState({ message: "", type: "" });
-
-  const queryParams = useQuery();
-  const referrerId = queryParams.get("ref");
   const navigate = useNavigate();
+  const isSearching = form.isSearching;
 
   const { isLoaded, loadError } = useLoadScript({
     googleMapsApiKey: googleMapsApiKey,
@@ -140,70 +122,6 @@ function PublicRegister() {
     );
   };
 
-  // Al cambiar un campo de ubicación se resetean los niveles inferiores que
-  // dependen de él (Zona -> sector, subsector, recinto y colegio;
-  // Sector -> subsector; Recinto -> colegio).
-  const handleUbicacionChange = (campo, valor) => {
-    setUbicacion((prev) => aplicarCambioUbicacion(prev, campo, valor));
-  };
-
-  const handleCedulaSearch = useCallback(async (inputCedula) => {
-    const cedulaNormalizada = inputCedula.replace(/-/g, "");
-
-    if (cedulaNormalizada.length === 11 && validarCedula(inputCedula)) {
-      setIsSearching(true);
-      setNotification({ message: "Buscando datos...", type: "info" });
-
-      try {
-        const result = await searchVotanteCallable({ cedula: inputCedula });
-        const { found, data } = result.data;
-
-        if (found) {
-          setNombre(data.nombre);
-
-          if (data.telefono) setTelefono(data.telefono);
-
-          setNotification({
-            message: "Datos cargados correctamente.",
-            type: "success",
-          });
-        } else {
-          setNombre("");
-          setNotification({
-            message: "No encontrado en el padrón.",
-            type: "error",
-          });
-        }
-      } catch (error) {
-        console.error(error);
-        setNotification({ message: "Error de conexión.", type: "error" });
-      } finally {
-        setIsSearching(false);
-      }
-    }
-  }, []);
-
-  const handleCedulaChange = (e) => {
-    const input = e.target.value.replace(/[^0-9]/g, "");
-    const normalized = input.slice(0, 11);
-
-    let formatted = normalized;
-    if (normalized.length > 3) {
-      formatted = `${normalized.slice(0, 3)}-${normalized.slice(3)}`;
-    }
-    if (normalized.length > 10) {
-      formatted = `${formatted.slice(0, 11)}-${formatted.slice(11)}`;
-    }
-
-    setCedula(formatted);
-
-    if (normalized.length === 11) {
-      if (validarCedula(formatted)) {
-        handleCedulaSearch(formatted);
-      }
-    }
-  };
-
   const handleSubmit = async (e) => {
     e.preventDefault();
     setNotification({ message: "", type: "" });
@@ -215,27 +133,9 @@ function PublicRegister() {
       return;
     }
 
-    const cedulaNormalizada = cedula.replace(/-/g, "");
-    if (cedulaNormalizada.length !== 11) {
-      setNotification({ message: "Formato de cédula incorrecto (debe tener 11 dígitos).", type: "error" });
-      return;
-    }
-
-    const cedulaFormateada = `${cedulaNormalizada.substring(0, 3)}-${cedulaNormalizada.substring(3, 10)}-${cedulaNormalizada.substring(10, 11)}`;
-    if (!validarCedula(cedulaFormateada)) {
-      setNotification({ message: "Formato de cédula incorrecto (ej: 001-1234567-8).", type: "error" });
-      return;
-    }
-    // Teléfono OBLIGATORIO
-    if (!telefono.trim() || !validarTelefono(telefono)) {
-      setNotification({ message: "El teléfono es obligatorio (mínimo 7 dígitos).", type: "error" });
-      return;
-    }
-    // Ubicación electoral: cinco niveles con valor, textos libres no vacíos y
-    // zona obligatoria del catálogo (ver validarUbicacion).
-    const errorUbicacion = validarUbicacion(ubicacion);
-    if (errorUbicacion) {
-      setNotification({ message: errorUbicacion, type: "error" });
+    const error = form.validar({ conCuenta: crearCuenta });
+    if (error) {
+      setNotification({ message: error, type: "error" });
       return;
     }
 
@@ -248,78 +148,51 @@ function PublicRegister() {
     }
 
     setLoading(true);
-
-    let registeredByData = {
-      registradoPor: "Página Pública",
-      registradoPorEmail: null,
-    };
-
-    if (referrerId) {
-      try {
-        const userDocRef = doc(db, "users", referrerId);
-        const userDocSnap = await getDoc(userDocRef);
-        if (userDocSnap.exists()) {
-          registeredByData = {
-            registradoPor: referrerId,
-            registradoPorEmail: userDocSnap.data().email,
-          };
-        } else {
-          setNotification({ message: "El enlace de referido no es válido.", type: "error" });
-          setLoading(false);
-          navigate("/registro");
-          return;
-        }
-      } catch (error) {
-        setNotification({ message: "Error al verificar el referido.", type: "error" });
-        setLoading(false);
-        return;
-      }
-    }
+    const ubicacionMapa = { lat: coordinates.lat, lng: coordinates.lng };
 
     try {
-      const registrationData = {
-        nombre,
-        apodo,
-        cedula: cedulaFormateada,
-        telefono,
-        provincia: selectedProvincia,
-        municipio: selectedMunicipio,
-        // Ubicación electoral: cada campo envía su valor final ("No identificado"
-        // -> ""; "Otro" -> texto normalizado; en otro caso el valor de catálogo).
-        zona: limpiarUbicacion(ubicacion.zona),
-        sector: valorUbicacionFinal(ubicacion, "sector"),
-        subsector: valorUbicacionFinal(ubicacion, "subsector"),
-        recinto: valorUbicacionFinal(ubicacion, "recinto"),
-        colegioElectoral: valorUbicacionFinal(ubicacion, "colegioElectoral"),
-        lat: coordinates.lat,
-        lng: coordinates.lng,
-        ...registeredByData,
-      };
+      if (crearCuenta) {
+        // Crea usuario + simpatizante en el servidor y luego inicia sesión.
+        const datos = await form.payloadCuenta();
+        const result = await registerAppUserCallable({
+          ...datos,
+          ...ubicacionMapa,
+          ref: referrerId || "",
+        });
+        trackCampaignEvents.registerSimpatizante();
+        try {
+          await signInWithEmailAndPassword(auth, result.data.email, datos.password);
+          navigate("/dashboard");
+        } catch (loginError) {
+          console.error("Cuenta creada, pero falló el inicio de sesión:", loginError);
+          form.reset();
+          setNotification({
+            message: "Tu cuenta fue creada. Inicia sesión con tu cédula y contraseña.",
+            type: "success",
+          });
+        }
+        return;
+      }
 
-      const result = await registerSimpatizanteCallable(registrationData);
+      const result = await registerSimpatizanteCallable({
+        ...form.payloadBase(),
+        ...ubicacionMapa,
+        ref: referrerId || "",
+      });
 
       if (result.data.success) {
         setNotification({ message: result.data.message, type: "success" });
-
         trackCampaignEvents.registerSimpatizante();
-
-        // Limpiar el estado del formulario
-        setNombre("");
-        setApodo("");
-        setCedula("");
-        setTelefono("");
+        form.reset();
         setAceptaTerminos(false);
-        setSelectedProvincia(PROVINCIA_FIJA);
-        setSelectedMunicipio(MUNICIPIO_FIJO);
-        setUbicacion(UBICACION_INICIAL);
         setCoordinates(initialCenter);
       } else {
         setNotification({ message: result.data.message, type: "error" });
       }
-    } catch (error) {
-      console.error("Error calling registerSimpatizante:", error);
+    } catch (err) {
+      console.error("Error en el registro público:", err);
       setNotification({
-        message: error.message || "No se pudo completar el registro.",
+        message: err.message || "No se pudo completar el registro.",
         type: "error",
       });
     } finally {
@@ -355,91 +228,33 @@ function PublicRegister() {
         <h2>Regístrate como simpatizante de Felix Encarnación</h2>
         <p>¡Quiero ser parte!</p>
 
-        {/* Cédula */}
-        <div className="input-group">
-          <label htmlFor="cedula">Cédula de Identidad</label>
-          <input
-            type="text"
-            id="cedula"
-            placeholder="001-1234567-8"
-            value={cedula}
-            onChange={handleCedulaChange}
-            required
-            disabled={isSearching || loading}
-          />
+        {/* ¿Solo simpatizante o también cuenta del equipo? */}
+        <div className="cuenta-toggle">
+          <div className="checkbox-group">
+            <input
+              type="checkbox"
+              id="crearCuenta"
+              checked={crearCuenta}
+              onChange={(e) => setCrearCuenta(e.target.checked)}
+              disabled={isSearching || loading}
+            />
+            <label htmlFor="crearCuenta">
+              Quiero una cuenta para registrar gente
+            </label>
+          </div>
+          {crearCuenta && (
+            <p className="cuenta-toggle-ayuda">
+              Tendrás acceso a la app como multiplicador. Sube tu foto y elige
+              una contraseña; el correo es opcional (sin correo entras con tu
+              cédula).
+            </p>
+          )}
         </div>
 
-        {/* Nombre */}
-        <div className="input-group">
-          <label htmlFor="nombre">Nombre Completo</label>
-          <input
-            type="text"
-            id="nombre"
-            value={nombre}
-            onChange={(e) => setNombre(e.target.value)}
-            required
-            disabled={isSearching || loading}
-          />
-        </div>
-
-        {/* Apodo (opcional) */}
-        <div className="input-group">
-          <label htmlFor="apodo">Apodo (opcional)</label>
-          <input
-            type="text"
-            id="apodo"
-            value={apodo}
-            onChange={(e) => setApodo(e.target.value)}
-            disabled={isSearching || loading}
-          />
-        </div>
-
-        {/* Teléfono */}
-        <div className="input-group">
-          <label htmlFor="telefono">Teléfono / Celular</label>
-          <input
-            type="tel"
-            id="telefono"
-            value={telefono}
-            onChange={(e) => setTelefono(e.target.value)}
-            required
-            disabled={isSearching || loading}
-          />
-        </div>
-
-        {/* Provincia */}
-        <div className="input-group">
-          <label htmlFor="provincia">Provincia</label>
-          <select
-            id="provincia"
-            value={selectedProvincia}
-            onChange={(e) => setSelectedProvincia(e.target.value)}
-            required
-            disabled={true}
-          >
-            <option value={PROVINCIA_FIJA}>{PROVINCIA_FIJA}</option>
-          </select>
-        </div>
-
-        {/* Municipio */}
-        <div className="input-group">
-          <label htmlFor="municipio">Municipio</label>
-          <select
-            id="municipio"
-            value={selectedMunicipio}
-            onChange={(e) => setSelectedMunicipio(e.target.value)}
-            required
-            disabled={true}
-          >
-            <option value={MUNICIPIO_FIJO}>{MUNICIPIO_FIJO}</option>
-          </select>
-        </div>
-
-        {/* Ubicación electoral: Zona → Sector → Subsector → Recinto → Colegio */}
-        <UbicacionElectoralFields
-          value={ubicacion}
-          onChange={handleUbicacionChange}
-          disabled={isSearching || loading}
+        <CamposPersona
+          form={form}
+          conCuenta={crearCuenta}
+          disabled={loading}
         />
 
         {/* Google Maps */}
@@ -496,15 +311,23 @@ function PublicRegister() {
 
         <button type="submit" disabled={loading || isSearching}>
           {loading
-            ? "Registrando..."
+            ? crearCuenta
+              ? "Creando tu cuenta..."
+              : "Registrando..."
             : isSearching
             ? "Buscando..."
+            : crearCuenta
+            ? "Crear mi cuenta"
             : "Firmar y Enviar"}
         </button>
 
-        {notification.message && (
-          <div className={`notification ${notification.type}`}>
-            {notification.message}
+        {(notification.message || form.avisoPadron) && (
+          <div
+            className={`notification ${
+              notification.message ? notification.type : form.avisoPadron.type
+            }`}
+          >
+            {notification.message || form.avisoPadron.message}
           </div>
         )}
       </form>

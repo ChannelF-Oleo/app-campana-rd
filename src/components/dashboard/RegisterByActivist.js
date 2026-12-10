@@ -297,9 +297,7 @@ function RegisterByActivist({ user }) {
         // Enviar las coordenadas
         lat: coordinates.lat,
         lng: coordinates.lng,
-        // Pass activist's data
-        registradoPor: user.uid,
-        registradoPorEmail: user.email,
+        // Quién registra lo toma el servidor de la sesión (request.auth).
       });
 
       if (result.data.success) {

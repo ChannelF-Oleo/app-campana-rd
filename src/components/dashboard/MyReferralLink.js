@@ -25,8 +25,12 @@ function MyReferralLink({ user }) {
 
   return (
     <div className="referral-link-container">
-      <h3>Tu Enlace Personal de Referido</h3>
-      <p>Comparte este enlace para que los nuevos simpatizantes queden registrados bajo tu perfil:</p>
+      <h3>Tu Enlace de Invitación</h3>
+      <p>
+        Comparte este enlace: quien lo abra queda inscrito como simpatizante
+        bajo tu perfil y, si quiere, puede crear su propia cuenta para registrar
+        gente y quedar en tu equipo.
+      </p>
       <div className="link-box">
         {/* Usamos un input de solo lectura para mostrar el enlace */}
         <input type="text" value={referralLink} readOnly />

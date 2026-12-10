@@ -1,6 +1,6 @@
-// Lógica COMPARTIDA para subir la foto de un usuario a Storage, reutilizada por
-// EditUserModal (editar) y CreateUser (crear). Antes vivía inline dentro del
-// modal de edición, acoplada al componente; aquí queda como util independiente.
+// Sube la foto de un usuario a Storage desde el navegador. Lo usa la edición de
+// usuarios (ManageUsers), que solo pueden hacer admins (ver storage.rules). Las
+// ALTAS no lo usan: envían la foto a la Cloud Function, que la guarda.
 //
 // CONTRATO:
 // - Este util SOLO comprime + sube el Blob a Storage y devuelve la ruta.

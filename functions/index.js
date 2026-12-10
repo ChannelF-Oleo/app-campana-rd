@@ -8,6 +8,8 @@ const { setGlobalOptions } = require("firebase-functions/v2");
 const { defineSecret } = require("firebase-functions/params");
 const { logger } = require("firebase-functions");
 const admin = require("firebase-admin");
+const { FieldValue, GeoPoint } = require("firebase-admin/firestore");
+const crypto = require("crypto");
 const { Resend } = require("resend");
 
 // Importación específica para Triggers de Auth (Aún usan v1)
@@ -66,6 +68,15 @@ let resendClient;
 // 1. AUTH TRIGGER: CREAR PERFIL AUTOMÁTICO Y ENVIAR CORREO DE BIENVENIDA
 // =========================================================================
 exports.createProfileForProvider = user().onCreate(async (userRecord) => {
+  // Solo para proveedores externos (Google/Apple). Las cuentas con contraseña
+  // las crean createUserAdmin/registerAppUser, que escriben el perfil completo;
+  // si este trigger se adelantaba, dejaba un "Usuario Sin Nombre" y un correo
+  // de bienvenida de más.
+  const esFederado = (userRecord.providerData || []).some(
+    (p) => p.providerId && p.providerId !== "password"
+  );
+  if (!esFederado) return;
+
   const db = admin.firestore();
   const userRef = db.collection("users").doc(userRecord.uid);
 
@@ -78,8 +89,8 @@ exports.createProfileForProvider = user().onCreate(async (userRecord) => {
       rol: "multiplicador", // Rol por defecto
       cedula: null,
       registrationCount: 0, // Inicializamos contador
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      lastActivity: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      lastActivity: FieldValue.serverTimestamp(),
       metodoRegistro: "google",
     };
 
@@ -175,8 +186,8 @@ exports.incrementUserRegistrationCount = onDocumentCreated(
     try {
       const userRef = admin.firestore().collection("users").doc(userId);
       await userRef.update({
-        registrationCount: admin.firestore.FieldValue.increment(1),
-        lastActivity: admin.firestore.FieldValue.serverTimestamp(),
+        registrationCount: FieldValue.increment(1),
+        lastActivity: FieldValue.serverTimestamp(),
       });
       logger.info(`Contador incrementado para usuario: ${userId}`);
     } catch (error) {
@@ -189,10 +200,8 @@ exports.incrementUserRegistrationCount = onDocumentCreated(
 // 4. CALLABLE: ELIMINAR USUARIO Y DATOS (DeleteUserAndData)
 // =========================================================================
 exports.deleteUserAndData = onCall(async (request) => {
-  // Verificar autenticación (Opcional: Verificar si es Admin)
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Debes estar autenticado.");
-  }
+  // Solo un admin puede borrar usuarios.
+  await exigirAdmin(request);
 
   const { uid } = request.data;
   if (!uid) throw new HttpsError("invalid-argument", "UID requerido.");
@@ -218,250 +227,284 @@ exports.deleteUserAndData = onCall(async (request) => {
 });
 
 // =========================================================================
-// 4. CALLABLE: CREAR USUARIO ADMIN Y ENVIAR CORREO DE BIENVENIDA
+// 4b. ALTA UNIFICADA DE USUARIOS (admin y público usan la MISMA lógica)
 // =========================================================================
-exports.createUserAdmin = onCall({ secrets: [resendApiKey] }, async (request) => {
-  const {
-    nombre,
-    apodo,
-    email,
-    password,
-    rol,
-    cedula,
-    telefono,
-    direccion,
-    zona,
-    sector,
-    subsector,
-    recinto,
-    provincia,
-    municipio,
-    colegioElectoral,
-  } = request.data;
+// createUserAdmin (consola de admin) y registerAppUser (formulario público y
+// enlace de invitación) comparten `crearUsuarioCompleto`, para que un usuario
+// quede igual sin importar por dónde entró: mismos campos obligatorios, foto
+// obligatoria, ubicación electoral completa y perfil de simpatizante vinculado.
 
-  // Fase 5: email OPCIONAL, teléfono OBLIGATORIO.
-  if (!nombre || !password || !rol || !cedula || !telefono) {
-    throw new HttpsError("invalid-argument", "Faltan datos obligatorios (nombre, cédula, teléfono, rol, contraseña).");
+const ROLES_VALIDOS = ["admin", "lider de zona", "multiplicador"];
+const ROL_LIDER = "lider de zona";
+const DOMINIO_EMAIL_SINTETICO = "@cedula.temp";
+// La foto llega ya comprimida desde el navegador (~150-300KB). 3MB deja margen
+// sin aceptar archivos sin procesar.
+const FOTO_MAX_BYTES = 3 * 1024 * 1024;
+
+const esEmailSintetico = (email) =>
+  typeof email === "string" && email.toLowerCase().endsWith(DOMINIO_EMAIL_SINTETICO);
+
+const texto = (valor) => (typeof valor === "string" ? valor.trim() : "");
+
+// Exige que quien llama sea admin (rol leído de Firestore, no del cliente).
+const exigirAdmin = async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Debes iniciar sesión.");
   }
+  const snap = await admin.firestore().collection("users").doc(request.auth.uid).get();
+  if (!snap.exists || snap.data().rol !== "admin") {
+    throw new HttpsError("permission-denied", "Solo un administrador puede hacer esto.");
+  }
+  return snap;
+};
 
-  // Estándar: cédula SOLO dígitos en Firestore.
-  const cedulaNorm = normalizarCedula(cedula);
+// Resuelve el uid del enlace de invitación (?ref=) en el SERVIDOR: el visitante
+// del formulario público no tiene sesión y las reglas no le dejan leer `users`.
+const resolverInvitador = async (ref) => {
+  const uid = texto(ref);
+  if (!uid) return null;
+  if (uid.includes("/")) {
+    throw new HttpsError("invalid-argument", "El enlace de invitación no es válido.");
+  }
+  const snap = await admin.firestore().collection("users").doc(uid).get();
+  if (!snap.exists) {
+    throw new HttpsError("invalid-argument", "El enlace de invitación no es válido.");
+  }
+  const datos = snap.data();
+  return { uid: snap.id, email: datos.email || null, rol: datos.rol || "" };
+};
+
+// Decodifica la foto (base64, con o sin prefijo data:) y verifica que sea una
+// imagen JPEG o PNG de tamaño razonable.
+const decodificarFoto = (fotoBase64) => {
+  const crudo = texto(fotoBase64).replace(/^data:[^;]+;base64,/, "");
+  if (!crudo) {
+    throw new HttpsError("invalid-argument", "La foto es obligatoria.");
+  }
+  const buffer = Buffer.from(crudo, "base64");
+  if (buffer.length === 0 || buffer.length > FOTO_MAX_BYTES) {
+    throw new HttpsError("invalid-argument", "La foto no es válida o es demasiado grande.");
+  }
+  const esJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const esPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  if (!esJpeg && !esPng) {
+    throw new HttpsError("invalid-argument", "La foto debe ser una imagen JPG o PNG.");
+  }
+  return { buffer, contentType: esJpeg ? "image/jpeg" : "image/png" };
+};
+
+// Guarda la foto en `votantes_fotos/{cedula}.jpg` (mismo nombre que usa la
+// consola de admin, que AvatarFoto prueba primero). El token de descarga hace
+// que getDownloadURL funcione en el cliente con archivos subidos por el Admin SDK.
+const guardarFotoUsuario = async (cedulaNorm, foto) => {
+  const fotoPath = `votantes_fotos/${cedulaNorm}.jpg`;
+  await admin
+    .storage()
+    .bucket()
+    .file(fotoPath)
+    .save(foto.buffer, {
+      resumable: false,
+      contentType: foto.contentType,
+      metadata: {
+        metadata: { firebaseStorageDownloadTokens: crypto.randomUUID() },
+      },
+    });
+  return fotoPath;
+};
+
+/**
+ * Crea Auth + `users` + simpatizante vinculado, con la foto.
+ *
+ * @param {object} datos  Campos del formulario (ver FormularioUsuario en el cliente).
+ * @param {object} opciones
+ * @param {string} opciones.rol             Rol a asignar (ya validado por el caller).
+ * @param {string} opciones.metodoRegistro  "admin" | "publico" | "enlace".
+ * @param {string} opciones.registradoPor   Valor de `registradoPor` del simpatizante nuevo.
+ * @param {?object} opciones.invitador      Resultado de resolverInvitador, o null.
+ */
+const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor, invitador }) => {
+  const nombre = texto(datos.nombre);
+  const telefono = texto(datos.telefono);
+  const password = typeof datos.password === "string" ? datos.password : "";
+  const cedulaNorm = normalizarCedula(datos.cedula);
+
+  if (!nombre || !telefono || !password) {
+    throw new HttpsError("invalid-argument", "Faltan datos obligatorios (nombre, cédula, teléfono, contraseña).");
+  }
   if (cedulaNorm.length !== 11) {
     throw new HttpsError("invalid-argument", "La cédula debe tener 11 dígitos.");
   }
+  if (password.length < 6) {
+    throw new HttpsError("invalid-argument", "La contraseña debe tener al menos 6 caracteres.");
+  }
+  if (!texto(datos.zona)) {
+    throw new HttpsError("invalid-argument", "La zona es obligatoria.");
+  }
+  const foto = decodificarFoto(datos.foto);
 
-  // Email: si el admin lo provee, se usa para Auth y notificación. Si no, se
-  // sintetiza uno a partir de la cédula (misma convención que SignUp) para que
-  // Firebase Auth tenga un identificador y el login por cédula siga funcionando.
-  const emailReal = email && email.trim() ? email.trim() : null;
-  const authEmail = emailReal || `${cedulaNorm}@cedula.temp`;
+  // Email opcional: sin él se sintetiza <cedula>@cedula.temp y se entra con la cédula.
+  const emailReal = texto(datos.email).toLowerCase() || null;
+  const authEmail = emailReal || `${cedulaNorm}${DOMINIO_EMAIL_SINTETICO}`;
+
+  const db = admin.firestore();
+
+  // Validaciones ANTES de tocar Storage o Auth.
+  const existente = await buscarUsuarioPorCedula(cedulaNorm);
+  if (existente) throw errorCedulaDuplicada(existente);
+  try {
+    await admin.auth().getUserByEmail(authEmail);
+    throw new HttpsError(
+      "already-exists",
+      emailReal ? "Ese correo ya pertenece a otra cuenta." : "Ya existe una cuenta con esa cédula."
+    );
+  } catch (error) {
+    if (error instanceof HttpsError) throw error;
+    if (error.code === "auth/invalid-email") {
+      throw new HttpsError("invalid-argument", "El correo no es válido.");
+    }
+    if (error.code !== "auth/user-not-found") throw error;
+  }
+
+  const fotoPath = await guardarFotoUsuario(cedulaNorm, foto);
+
+  const userRecord = await admin.auth().createUser({
+    email: authEmail,
+    password,
+    displayName: nombre,
+  });
+
+  const perfilSimpatizante = {
+    nombre,
+    apodo: texto(datos.apodo),
+    cedula: cedulaNorm,
+    email: authEmail,
+    telefono,
+    zona: texto(datos.zona),
+    sector: texto(datos.sector),
+    subsector: texto(datos.subsector),
+    recinto: texto(datos.recinto),
+    colegioElectoral: texto(datos.colegioElectoral),
+    provincia: texto(datos.provincia),
+    municipio: texto(datos.municipio),
+  };
+  if (typeof datos.lat === "number" && typeof datos.lng === "number") {
+    perfilSimpatizante.lat = datos.lat;
+    perfilSimpatizante.lng = datos.lng;
+    perfilSimpatizante.ubicacion = new GeoPoint(datos.lat, datos.lng);
+  }
 
   try {
-    const existente = await buscarUsuarioPorCedula(cedulaNorm);
-    if (existente) throw errorCedulaDuplicada(existente);
-
-    const userRecord = await admin.auth().createUser({
-      email: authEmail,
-      password,
-      displayName: nombre,
-      disabled: false,
-    });
-
     const userData = {
       uid: userRecord.uid,
       nombre,
-      apodo: apodo || "",
+      apodo: perfilSimpatizante.apodo,
       email: authEmail,
       telefono,
       rol,
       cedula: cedulaNorm,
+      fotoPath,
       registrationCount: 0,
-      lastActivity: admin.firestore.FieldValue.serverTimestamp(),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      metodoRegistro,
+      createdAt: FieldValue.serverTimestamp(),
+      lastActivity: FieldValue.serverTimestamp(),
     };
-
-    await admin.firestore().collection("users").doc(userRecord.uid).set(userData);
-
-    // Datos del perfil de simpatizante (mismos campos que el form de simpatizante).
-    const perfilSimpatizante = {
-      nombre,
-      apodo: apodo || "",
-      cedula: cedulaNorm,
-      email: authEmail,
-      telefono,
-      direccion: direccion || "",
-      zona: zona || "",
-      sector: sector || "",
-      subsector: subsector || "",
-      recinto: recinto || "",
-      provincia: provincia || "",
-      municipio: municipio || "",
-      colegioElectoral: colegioElectoral || "",
-    };
-
-    // Perfil de simpatizante vinculado (colecciones separadas, unidas por cédula/UID).
-    // Regla (Fase 3): si la cédula YA existe en simpatizantes, no se crea otro doc,
-    // solo se vincula por usuarioId. Si no existe, se crea el perfil ya vinculado.
-    const simpRef = admin.firestore().collection("simpatizantes");
-    const existing = await simpRef.where("cedula", "==", cedulaNorm).get();
-    if (existing.empty) {
-      await simpRef.add({
-        ...perfilSimpatizante,
-        usuarioId: userRecord.uid,
-        registradoPor: "Admin Console",
-        esUsuarioInterno: true,
-        fechaRegistro: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    } else {
-      // Ya existe: vincular por UID y completar datos (merge, sin duplicar).
-      await existing.docs[0].ref.set(
-        {
-          ...perfilSimpatizante,
-          usuarioId: userRecord.uid,
-          esUsuarioInterno: true,
-        },
-        { merge: true }
-      );
-    }
-
-    // Correo de bienvenida SOLO si hay email real (no al sintético @cedula.temp).
-    // Además se AÍSLA: si Resend falla, el usuario YA quedó creado y no debe
-    // hacer fallar toda la operación ni aparentar que el usuario no se creó.
-    let emailSent = false;
-    if (emailReal) {
-      try {
-        await sendUserWelcomeEmail(emailReal, nombre, rol);
-        emailSent = true;
-      } catch (mailError) {
-        logger.error(
-          `Usuario ${emailReal} creado OK, pero falló el correo de bienvenida:`,
-          mailError
-        );
+    if (invitador) {
+      userData.invitadoPor = invitador.uid;
+      // Si invita un Líder de Zona, el nuevo multiplicador entra a su equipo.
+      if (invitador.rol === ROL_LIDER && rol === "multiplicador") {
+        userData.liderAsignado = invitador.uid;
       }
     }
+    await db.collection("users").doc(userRecord.uid).set(userData);
+  } catch (error) {
+    // Sin perfil la cuenta queda inservible: deshacemos el alta en Auth.
+    await admin.auth().deleteUser(userRecord.uid).catch(() => {});
+    throw error;
+  }
 
+  // Simpatizante vinculado (unidos por cédula/UID). Si la cédula ya existía, se
+  // completa y vincula SIN cambiar quién la registró (no se roba el crédito).
+  const simpRef = db.collection("simpatizantes");
+  const simp = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
+  if (simp.empty) {
+    await simpRef.add({
+      ...perfilSimpatizante,
+      usuarioId: userRecord.uid,
+      esUsuarioInterno: true,
+      registradoPor,
+      registradoPorEmail: invitador ? invitador.email : null,
+      fechaRegistro: FieldValue.serverTimestamp(),
+    });
+  } else {
+    await simp.docs[0].ref.set(
+      { ...perfilSimpatizante, usuarioId: userRecord.uid, esUsuarioInterno: true },
+      { merge: true }
+    );
+  }
+
+  // El correo de bienvenida lo envía el trigger sendWelcomeEmailToUser.
+  return { uid: userRecord.uid, authEmail, emailReal };
+};
+
+const traducirErrorAlta = (error, contexto) => {
+  if (error instanceof HttpsError) return error;
+  if (error.code === "auth/email-already-exists") {
+    return new HttpsError("already-exists", "Ese correo ya pertenece a otra cuenta.");
+  }
+  if (error.code === "auth/invalid-email") {
+    return new HttpsError("invalid-argument", "El correo no es válido.");
+  }
+  logger.error(`Error en ${contexto}:`, error);
+  return new HttpsError("internal", "No se pudo crear la cuenta.");
+};
+
+// =========================================================================
+// 4c. CALLABLE: CREAR USUARIO DESDE LA CONSOLA DE ADMIN
+// =========================================================================
+exports.createUserAdmin = onCall(async (request) => {
+  await exigirAdmin(request);
+  const datos = request.data || {};
+  if (!ROLES_VALIDOS.includes(datos.rol)) {
+    throw new HttpsError("invalid-argument", "Rol no válido.");
+  }
+  try {
+    const { uid, emailReal } = await crearUsuarioCompleto(datos, {
+      rol: datos.rol,
+      metodoRegistro: "admin",
+      registradoPor: "Admin Console",
+      invitador: null,
+    });
     return {
       success: true,
-      uid: userRecord.uid,
-      emailSent,
+      uid,
       message: emailReal
-        ? emailSent
-          ? "Usuario creado y correo de bienvenida enviado."
-          : "Usuario creado. El correo de bienvenida no pudo enviarse."
+        ? "Usuario creado. Se le enviará un correo de bienvenida."
         : "Usuario creado (sin email; podrá iniciar sesión con su cédula).",
     };
   } catch (error) {
-    if (error instanceof HttpsError) throw error;
-    if (error.code === "auth/email-already-exists") {
-      throw new HttpsError(
-        "already-exists",
-        emailReal
-          ? "Ese correo ya pertenece a otra cuenta."
-          : "Ya existe una cuenta con esa cédula."
-      );
-    }
-    throw new HttpsError("internal", error.message);
+    throw traducirErrorAlta(error, "createUserAdmin");
   }
 });
 
 // =========================================================================
-// 5. CALLABLE: AUTO-REGISTRO DE USUARIO DE LA APP (/registro-app)
+// 5. CALLABLE: AUTO-REGISTRO PÚBLICO (/registro con "quiero una cuenta")
 // =========================================================================
-// Antes este alta se hacía en el cliente (createUserWithEmailAndPassword +
-// setDoc) y tenía dos fallos:
-//  - Nada impedía crear una segunda cuenta con una cédula ya registrada: el
-//    email es real, así que Auth no lo detecta.
-//  - Carrera con createProfileForProvider: si el trigger creaba el perfil
-//    primero, el setDoc del cliente pasaba a ser un UPDATE que las reglas
-//    rechazan, y el usuario quedaba como "Usuario Sin Nombre" sin cédula.
-// Aquí se valida la cédula antes de tocar Auth y el perfil se escribe con
-// privilegios de admin (pisa al del trigger si este llegó antes).
+// Siempre crea un multiplicador. Si viene `ref` (enlace de invitación), se
+// guarda quién invitó y el simpatizante cuenta para esa persona. Devuelve el
+// email de Auth para que el cliente inicie sesión (sintético si no dio correo).
 exports.registerAppUser = onCall(async (request) => {
-  const { nombre, email, password, cedula, telefono, municipio, provincia } =
-    request.data || {};
-
-  const nombreLimpio = (nombre || "").trim();
-  const emailLimpio = (email || "").trim().toLowerCase();
-  if (!nombreLimpio || !emailLimpio || !password) {
-    throw new HttpsError("invalid-argument", "Faltan datos obligatorios (nombre, cédula, correo, contraseña).");
-  }
-  if (String(password).length < 6) {
-    throw new HttpsError("invalid-argument", "La contraseña debe tener al menos 6 caracteres.");
-  }
-  const cedulaNorm = normalizarCedula(cedula);
-  if (cedulaNorm.length !== 11) {
-    throw new HttpsError("invalid-argument", "La cédula debe tener 11 dígitos.");
-  }
-
-  const db = admin.firestore();
+  const datos = request.data || {};
   try {
-    const existente = await buscarUsuarioPorCedula(cedulaNorm);
-    if (existente) {
-      throw new HttpsError(
-        "already-exists",
-        "Ya existe una cuenta con esta cédula. Inicia sesión o recupera tu contraseña."
-      );
-    }
-
-    const userRecord = await admin.auth().createUser({
-      email: emailLimpio,
-      password,
-      displayName: nombreLimpio,
-    });
-
-    await db.collection("users").doc(userRecord.uid).set({
-      uid: userRecord.uid,
-      nombre: nombreLimpio,
-      email: emailLimpio,
-      cedula: cedulaNorm,
-      telefono: telefono || "",
+    const invitador = await resolverInvitador(datos.ref);
+    const { uid, authEmail } = await crearUsuarioCompleto(datos, {
       rol: "multiplicador",
-      registrationCount: 0,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      lastActivity: admin.firestore.FieldValue.serverTimestamp(),
-      metodoRegistro: "email",
+      metodoRegistro: invitador ? "enlace" : "publico",
+      registradoPor: invitador ? invitador.uid : "Página Pública",
+      invitador,
     });
-
-    // Perfil de simpatizante: si la cédula ya existe solo se vincula (sin
-    // pisar su ubicación con vacíos); si no, se crea ya vinculado.
-    const simpRef = db.collection("simpatizantes");
-    const simp = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
-    if (simp.empty) {
-      await simpRef.add({
-        nombre: nombreLimpio,
-        cedula: cedulaNorm,
-        email: emailLimpio,
-        telefono: telefono || "",
-        zona: "",
-        sector: "",
-        subsector: "",
-        recinto: "",
-        colegioElectoral: "",
-        municipio: municipio || "N/A",
-        provincia: provincia || "N/A",
-        usuarioId: userRecord.uid,
-        registradoPor: "App Reg Automático",
-        esUsuarioInterno: true,
-        fechaRegistro: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    } else {
-      await simp.docs[0].ref.set(
-        { usuarioId: userRecord.uid, esUsuarioInterno: true },
-        { merge: true }
-      );
-    }
-
-    return { success: true, uid: userRecord.uid };
+    return { success: true, uid, email: authEmail };
   } catch (error) {
-    if (error instanceof HttpsError) throw error;
-    if (error.code === "auth/email-already-exists") {
-      throw new HttpsError("already-exists", "Este correo ya está registrado.");
-    }
-    if (error.code === "auth/invalid-email") {
-      throw new HttpsError("invalid-argument", "El correo no es válido.");
-    }
-    logger.error("Error en registerAppUser:", error);
-    throw new HttpsError("internal", "No se pudo crear la cuenta.");
+    throw traducirErrorAlta(error, "registerAppUser");
   }
 });
 
@@ -561,7 +604,7 @@ exports.searchVotanteByCedula = onCall(async (request) => {
 // =========================================================================
 
 exports.registerSimpatizante = onCall(async (request) => {
-  const data = request.data;
+  const data = request.data || {};
   if (!data.cedula) throw new HttpsError("invalid-argument", "Falta cédula");
 
   // Estándar: cédula SOLO dígitos. Normalizamos ANTES de consultar y guardar,
@@ -574,6 +617,22 @@ exports.registerSimpatizante = onCall(async (request) => {
   const db = admin.firestore();
   const simpRef = db.collection("simpatizantes");
 
+  // Quién registra se decide en el SERVIDOR, nunca con lo que mande el cliente:
+  // con sesión -> el activista logueado; sin sesión -> el enlace de invitación
+  // (?ref=) si es válido, o "Página Pública".
+  let registradoPor = "Página Pública";
+  let registradoPorEmail = null;
+  if (request.auth) {
+    registradoPor = request.auth.uid;
+    registradoPorEmail = request.auth.token.email || null;
+  } else {
+    const invitador = await resolverInvitador(data.ref);
+    if (invitador) {
+      registradoPor = invitador.uid;
+      registradoPorEmail = invitador.email;
+    }
+  }
+
   try {
     // Vínculo con usuario: si la cédula pertenece a un usuario, guardamos su UID.
     const userSnap = await db
@@ -583,23 +642,33 @@ exports.registerSimpatizante = onCall(async (request) => {
       .get();
     const usuarioId = userSnap.empty ? null : userSnap.docs[0].id;
 
-    // Campos derivados/normalizados comunes.
+    // Solo los campos del formulario: nada de usuarioId, esUsuarioInterno, etc.
     const payload = {
-      ...data,
+      nombre: texto(data.nombre),
+      apodo: texto(data.apodo),
       cedula: cedulaNorm,
-      ubicacion:
-        data.lat && data.lng
-          ? new admin.firestore.GeoPoint(data.lat, data.lng)
-          : null,
+      telefono: texto(data.telefono),
+      provincia: texto(data.provincia),
+      municipio: texto(data.municipio),
+      zona: texto(data.zona),
+      sector: texto(data.sector),
+      subsector: texto(data.subsector),
+      recinto: texto(data.recinto),
+      colegioElectoral: texto(data.colegioElectoral),
     };
+    if (typeof data.lat === "number" && typeof data.lng === "number") {
+      payload.lat = data.lat;
+      payload.lng = data.lng;
+      payload.ubicacion = new GeoPoint(data.lat, data.lng);
+    }
     if (usuarioId) payload.usuarioId = usuarioId;
 
     // ¿Ya existe un simpatizante con esta cédula?
-    const dup = await simpRef.where("cedula", "==", cedulaNorm).get();
+    const dup = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
 
     if (!dup.empty) {
-      // Ya registrado: actualizamos sus datos (sin duplicar, conservando
-      // fechaRegistro y sin re-contar el registro del activista).
+      // Ya registrado: actualizamos sus datos sin duplicar, conservando
+      // fechaRegistro y quién lo registró (no se re-cuenta ni se roba el crédito).
       await dup.docs[0].ref.set(payload, { merge: true });
       return {
         success: true,
@@ -611,7 +680,9 @@ exports.registerSimpatizante = onCall(async (request) => {
     // No existe: creamos el perfil (vinculado si corresponde).
     await simpRef.add({
       ...payload,
-      fechaRegistro: admin.firestore.FieldValue.serverTimestamp(),
+      registradoPor,
+      registradoPorEmail,
+      fechaRegistro: FieldValue.serverTimestamp(),
     });
     return { success: true, message: "Registro exitoso." };
   } catch (error) {
@@ -682,10 +753,12 @@ exports.sendWelcomeEmailToSimpatizante = onDocumentCreated(
   },
   async (event) => {
     const data = event.data?.data();
-    if (!data || !data.email) {
+    if (!data || !data.email || esEmailSintetico(data.email)) {
       logger.info("Simpatizante sin email, no se envía correo");
       return;
     }
+    // Los usuarios del equipo ya reciben la bienvenida de usuario.
+    if (data.esUsuarioInterno) return;
 
     const nombre = data.nombre || "Simpatizante";
     
@@ -710,7 +783,7 @@ exports.sendWelcomeEmailToUser = onDocumentCreated(
   },
   async (event) => {
     const data = event.data?.data();
-    if (!data || !data.email) {
+    if (!data || !data.email || esEmailSintetico(data.email)) {
       logger.info("Usuario sin email, no se envía correo");
       return;
     }

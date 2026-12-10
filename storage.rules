@@ -2,18 +2,21 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    // Aplica a todos los archivos en el almacenamiento
+
+    function isAdmin() {
+      return request.auth != null &&
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.rol == 'admin';
+    }
+
     match /{allPaths=**} {
-      // 1. PERMITIR LECTURA:
-      // Opción A (Segura): Solo usuarios que han iniciado sesión pueden ver las fotos
+      // LECTURA: cualquier usuario con sesión puede ver las fotos.
       allow read: if request.auth != null;
 
-      // Opción B (Pública - Solo para probar si falla la autenticación):
-      // allow read: if true; 
-
-      // 2. PERMITIR ESCRITURA:
-      // Solo usuarios autenticados pueden subir archivos
-      allow write: if request.auth != null;
+      // ESCRITURA: solo admins (editar foto en ManageUsers). Las altas de
+      // usuarios (admin y público) suben la foto desde las Cloud Functions con
+      // el Admin SDK, que no pasa por estas reglas. Antes cualquier usuario con
+      // sesión podía sobrescribir cualquier foto, incluidas las del padrón.
+      allow write: if isAdmin();
     }
   }
 }
