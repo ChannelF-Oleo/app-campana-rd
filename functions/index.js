@@ -35,10 +35,15 @@ const normalizarCedula = (cedula) =>
 // (normalizada) o null. Todo flujo que crea usuarios debe consultarlo ANTES de
 // crear la cuenta en Auth: si el email es real (no el sintético
 // <cedula>@cedula.temp), Auth no detecta que la persona ya tiene cuenta.
-// También busca el formato con guiones de los registros antiguos.
-const buscarUsuarioPorCedula = async (cedulaNorm) => {
+// Formatos con los que puede estar guardada una cédula: normalizada y, en
+// registros antiguos, con guiones (001-1234567-8).
+const formatosCedula = (cedulaNorm) => {
   const guiones = cedulaNorm.replace(/^(\d{3})(\d{7})(\d)$/, "$1-$2-$3");
-  const formatos = guiones === cedulaNorm ? [cedulaNorm] : [cedulaNorm, guiones];
+  return guiones === cedulaNorm ? [cedulaNorm] : [cedulaNorm, guiones];
+};
+
+const buscarUsuarioPorCedula = async (cedulaNorm) => {
+  const formatos = formatosCedula(cedulaNorm);
   const snap = await admin
     .firestore()
     .collection("users")
@@ -287,6 +292,53 @@ const resolverInvitador = async (ref) => {
   }
 };
 
+// Límite de altas públicas por IP (el formulario es anónimo y cada alta sube
+// una foto y crea una cuenta). Holgado para jornadas con wifi compartido.
+const LIMITE_ALTAS_POR_IP = 30;
+const VENTANA_ALTAS_MS = 60 * 60 * 1000;
+
+const ipDeLaPeticion = (request) => {
+  const raw = request.rawRequest;
+  if (!raw) return "";
+  const reenviada = raw.headers && raw.headers["x-forwarded-for"];
+  return (
+    (typeof reenviada === "string" && reenviada.split(",")[0].trim()) ||
+    raw.ip ||
+    (raw.socket && raw.socket.remoteAddress) ||
+    ""
+  );
+};
+
+// Cuenta el intento y lanza resource-exhausted si la IP superó el límite. La
+// IP se guarda hasheada.
+const limitarAltasPorIp = async (request) => {
+  const ip = ipDeLaPeticion(request);
+  if (!ip) {
+    logger.warn("Alta pública sin IP identificable: no se aplica el límite.");
+    return;
+  }
+  const id = crypto.createHash("sha256").update(ip).digest("hex");
+  const ref = admin.firestore().collection("limites_registro").doc(id);
+  const permitido = await admin.firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const ahora = Date.now();
+    const datos = snap.exists ? snap.data() : null;
+    if (!datos || ahora - datos.inicio > VENTANA_ALTAS_MS) {
+      tx.set(ref, { inicio: ahora, conteo: 1 });
+      return true;
+    }
+    if (datos.conteo >= LIMITE_ALTAS_POR_IP) return false;
+    tx.update(ref, { conteo: datos.conteo + 1 });
+    return true;
+  });
+  if (!permitido) {
+    throw new HttpsError(
+      "resource-exhausted",
+      "Demasiados registros desde esta conexión. Inténtalo de nuevo más tarde."
+    );
+  }
+};
+
 // Coordenadas del mapa: solo se aceptan números finitos dentro de rango (si no,
 // GeoPoint lanza a mitad del alta). Devuelve los campos a guardar, o {}.
 const camposUbicacionMapa = (lat, lng) => {
@@ -425,12 +477,13 @@ const soloCamposVacios = (existente, nuevos) => {
  * @param {string} opciones.registradoPor   Valor de `registradoPor` del simpatizante nuevo.
  * @param {?object} opciones.invitador      Resultado de resolverInvitador, o null.
  * @param {boolean} opciones.esAdmin        true si lo crea un admin autenticado.
+ * @param {?object} opciones.request        Petición original (para limitar altas públicas por IP).
  *   Las altas públicas (anónimas) no revelan nombres, no sobrescriben la foto
  *   existente ni los datos de un simpatizante ya registrado.
  */
 const crearUsuarioCompleto = async (
   datos,
-  { rol, metodoRegistro, registradoPor, invitador, esAdmin }
+  { rol, metodoRegistro, registradoPor, invitador, esAdmin, request }
 ) => {
   const nombre = texto(datos.nombre);
   const telefono = texto(datos.telefono);
@@ -458,6 +511,7 @@ const crearUsuarioCompleto = async (
   const db = admin.firestore();
 
   // Validaciones ANTES de tocar Storage o Auth.
+  if (!esAdmin) await limitarAltasPorIp(request);
   const existente = await buscarUsuarioPorCedula(cedulaNorm);
   if (existente) {
     throw esAdmin
@@ -516,7 +570,7 @@ const crearUsuarioCompleto = async (
     // Simpatizante vinculado (unidos por cédula/UID). Si la cédula ya existía, se
     // vincula SIN cambiar quién la registró (no se roba el crédito).
     const simpRef = db.collection("simpatizantes");
-    const simp = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
+    const simp = await simpRef.where("cedula", "in", formatosCedula(cedulaNorm)).limit(1).get();
     const vinculo = { usuarioId: userRecord.uid, esUsuarioInterno: true };
     if (simp.empty) {
       const nuevo = await simpRef.add({
@@ -582,7 +636,9 @@ const crearUsuarioCompleto = async (
     for (const paso of deshacer.reverse()) {
       await paso().catch((e) => logger.error("Fallo al deshacer un paso del alta:", e));
     }
-    await admin.auth().deleteUser(userRecord.uid).catch(() => {});
+    await admin.auth().deleteUser(userRecord.uid).catch((e) => {
+      logger.error(`No se pudo borrar la cuenta huérfana ${userRecord.uid} (${authEmail}):`, e);
+    });
     throw error;
   }
 
@@ -647,6 +703,7 @@ exports.registerAppUser = onCall(async (request) => {
       registradoPor: invitador ? invitador.uid : "Página Pública",
       invitador,
       esAdmin: false,
+      request,
     });
     return { success: true, uid, email: authEmail, fotoConservada };
   } catch (error) {
@@ -781,12 +838,8 @@ exports.registerSimpatizante = onCall(async (request) => {
 
   try {
     // Vínculo con usuario: si la cédula pertenece a un usuario, guardamos su UID.
-    const userSnap = await db
-      .collection("users")
-      .where("cedula", "==", cedulaNorm)
-      .limit(1)
-      .get();
-    const usuarioId = userSnap.empty ? null : userSnap.docs[0].id;
+    const userDoc = await buscarUsuarioPorCedula(cedulaNorm);
+    const usuarioId = userDoc ? userDoc.id : null;
 
     // Solo los campos del formulario: nada de usuarioId, esUsuarioInterno, etc.
     const payload = {
@@ -806,7 +859,7 @@ exports.registerSimpatizante = onCall(async (request) => {
     if (usuarioId) payload.usuarioId = usuarioId;
 
     // ¿Ya existe un simpatizante con esta cédula?
-    const dup = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
+    const dup = await simpRef.where("cedula", "in", formatosCedula(cedulaNorm)).limit(1).get();
 
     if (!dup.empty) {
       // Ya registrado: actualizamos sus datos sin duplicar, conservando

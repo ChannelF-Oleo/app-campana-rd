@@ -29,7 +29,7 @@ function MyReferralLink({ user }) {
       <p>
         Comparte este enlace: quien lo abra queda inscrito como simpatizante
         bajo tu perfil y, si quiere, puede crear su propia cuenta para registrar
-        gente y quedar en tu equipo.
+        gente{user.rol === "lider de zona" ? " y quedar en tu equipo" : ""}.
       </p>
       <div className="link-box">
         {/* Usamos un input de solo lectura para mostrar el enlace */}

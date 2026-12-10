@@ -77,6 +77,9 @@ export function useFormularioPersona() {
   const [ubicacion, setUbicacion] = useState(UBICACION_INICIAL);
   const [fotoFile, setFotoFile] = useState(null);
   const [fotoPreview, setFotoPreview] = useState(null);
+  // Cambia en cada reset para remontar el <input type="file"> (no controlado)
+  // y que no siga mostrando el archivo anterior.
+  const [fotoInputKey, setFotoInputKey] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
   // Aviso del autocompletado desde el padrón ({ message, type }).
   const [avisoPadron, setAvisoPadron] = useState(null);
@@ -171,6 +174,7 @@ export function useFormularioPersona() {
     setFoto(null);
     setAvisoPadron(null);
     autollenadoRef.current = { nombre: "", telefono: "" };
+    setFotoInputKey((k) => k + 1);
   }, [setFoto]);
 
   /**
@@ -229,6 +233,7 @@ export function useFormularioPersona() {
     valores,
     ubicacion,
     fotoPreview,
+    fotoInputKey,
     isSearching,
     avisoPadron,
     setCampo,
@@ -324,6 +329,7 @@ export function CamposPersona({ form, conCuenta, disabled, etiquetaPassword }) {
           <div className="input-group">
             <label htmlFor="foto">Foto (obligatoria)</label>
             <input
+              key={form.fotoInputKey}
               type="file"
               id="foto"
               accept="image/jpeg,image/png"
