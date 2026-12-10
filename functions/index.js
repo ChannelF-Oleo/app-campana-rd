@@ -295,14 +295,19 @@ const resolverInvitador = async (ref) => {
 // Límite de altas públicas por IP (el formulario es anónimo y cada alta sube
 // una foto y crea una cuenta). Holgado para jornadas con wifi compartido.
 const LIMITE_ALTAS_POR_IP = 30;
+// Registro de simpatizante sin sesión (sin foto ni cuenta): más holgado.
+const LIMITE_SIMPATIZANTES_POR_IP = 100;
 const VENTANA_ALTAS_MS = 60 * 60 * 1000;
 
 const ipDeLaPeticion = (request) => {
   const raw = request.rawRequest;
   if (!raw) return "";
+  // El front end de Google AÑADE la IP real al final de X-Forwarded-For; lo
+  // que va antes lo puede escribir el cliente, así que usamos la última.
   const reenviada = raw.headers && raw.headers["x-forwarded-for"];
+  const ultima = typeof reenviada === "string" ? reenviada.split(",").pop().trim() : "";
   return (
-    (typeof reenviada === "string" && reenviada.split(",")[0].trim()) ||
+    ultima ||
     raw.ip ||
     (raw.socket && raw.socket.remoteAddress) ||
     ""
@@ -311,13 +316,13 @@ const ipDeLaPeticion = (request) => {
 
 // Cuenta el intento y lanza resource-exhausted si la IP superó el límite. La
 // IP se guarda hasheada.
-const limitarAltasPorIp = async (request) => {
+const limitarAltasPorIp = async (request, { tipo = "cuenta", limite = LIMITE_ALTAS_POR_IP } = {}) => {
   const ip = ipDeLaPeticion(request);
   if (!ip) {
     logger.warn("Alta pública sin IP identificable: no se aplica el límite.");
     return;
   }
-  const id = crypto.createHash("sha256").update(ip).digest("hex");
+  const id = `${tipo}_${crypto.createHash("sha256").update(ip).digest("hex")}`;
   const ref = admin.firestore().collection("limites_registro").doc(id);
   const permitido = await admin.firestore().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -327,7 +332,7 @@ const limitarAltasPorIp = async (request) => {
       tx.set(ref, { inicio: ahora, conteo: 1 });
       return true;
     }
-    if (datos.conteo >= LIMITE_ALTAS_POR_IP) return false;
+    if (datos.conteo >= limite) return false;
     tx.update(ref, { conteo: datos.conteo + 1 });
     return true;
   });
@@ -593,8 +598,12 @@ const crearUsuarioCompleto = async (
       const actual = docSimp.data();
       // El admin puede corregir los datos; el alta pública solo completa los
       // vacíos, y nunca cambia un correo real por el sintético.
+      // Lo que el admin deja en blanco tampoco borra lo que ya había.
+      const sinVacios = Object.fromEntries(
+        Object.entries(perfilSimpatizante).filter(([, v]) => v !== "")
+      );
       const cambios = {
-        ...(esAdmin ? perfilSimpatizante : soloCamposVacios(actual, perfilSimpatizante)),
+        ...(esAdmin ? sinVacios : soloCamposVacios(actual, perfilSimpatizante)),
         ...vinculo,
       };
       if (!emailReal && actual.email && !esEmailSintetico(actual.email)) {
@@ -829,6 +838,10 @@ exports.registerSimpatizante = onCall(async (request) => {
     registradoPor = request.auth.uid;
     registradoPorEmail = request.auth.token.email || null;
   } else {
+    await limitarAltasPorIp(request, {
+      tipo: "simpatizante",
+      limite: LIMITE_SIMPATIZANTES_POR_IP,
+    });
     const invitador = await resolverInvitador(data.ref);
     if (invitador) {
       registradoPor = invitador.uid;
