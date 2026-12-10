@@ -372,20 +372,17 @@ const decodificarFoto = (fotoBase64) => {
   return { buffer, contentType: esJpeg ? "image/jpeg" : "image/png" };
 };
 
-// Rutas donde puede estar ya la foto de una cédula (las mismas que sondean
-// AvatarFoto y fotoExport: el padrón está casi todo con guiones).
-const rutasFotoCedula = (cedulaNorm) => {
-  const guiones = cedulaNorm.replace(/^(\d{3})(\d{7})(\d)$/, "$1-$2-$3");
-  const rutas = [];
-  for (const base of [cedulaNorm, guiones]) {
-    for (const ext of ["jpg", "JPG", "jpeg", "png"]) rutas.push(`votantes_fotos/${base}.${ext}`);
-  }
-  return rutas;
-};
+// Fotos "nuevas" (subidas por la app) de una cédula: sin guiones. Las del
+// padrón están CON guiones y muchas son de otra persona; AvatarFoto y
+// fotoExport prueban primero las sin guiones justamente para que una foto
+// nueva le gane a la del padrón (ver src/utils/fotoExport.js). Por eso el alta
+// pública solo respeta una foto nueva ya existente, nunca toca las del padrón.
+const rutasFotoNueva = (cedulaNorm) =>
+  ["jpg", "JPG", "jpeg", "png"].map((ext) => `votantes_fotos/${cedulaNorm}.${ext}`);
 
 const buscarFotoExistente = async (cedulaNorm) => {
   const bucket = admin.storage().bucket();
-  for (const ruta of rutasFotoCedula(cedulaNorm)) {
+  for (const ruta of rutasFotoNueva(cedulaNorm)) {
     const [existe] = await bucket.file(ruta).exists();
     if (existe) return ruta;
   }
@@ -396,9 +393,9 @@ const buscarFotoExistente = async (cedulaNorm) => {
 // consola de admin, que AvatarFoto prueba primero). El token de descarga hace
 // que getDownloadURL funcione en el cliente con archivos subidos por el Admin SDK.
 //
-// - Alta pública (sobrescribir=false): si la cédula YA tiene foto en cualquiera
-//   de sus rutas, se conserva y no se escribe nada (un visitante anónimo no puede
-//   cambiar la foto del padrón de otra persona).
+// - Alta pública (sobrescribir=false): si la cédula YA tiene una foto nueva (sin
+//   guiones), se conserva y no se escribe nada: un visitante anónimo no puede
+//   reemplazar la foto que subió un admin o una cuenta anterior.
 // - Admin (sobrescribir=true): reemplaza, pero guarda el contenido anterior para
 //   poder restaurarlo si el alta se deshace.
 //

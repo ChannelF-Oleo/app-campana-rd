@@ -151,6 +151,7 @@ export function useFormularioPersona() {
         };
       });
       if (
+        formateada !== valores.cedula &&
         normalizarCedula(formateada).length === CEDULA_LONGITUD &&
         validarCedula(formateada)
       ) {
