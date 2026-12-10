@@ -36,7 +36,6 @@ import Loader from "./components/ui/Loader";
 // gráficos (Dashboard) y panel de administración.
 const Login = lazy(() => import("./components/pages/Login"));
 const PublicRegister = lazy(() => import("./components/pages/PublicRegister"));
-const RegisterAppUser = lazy(() => import("./components/pages/RegisterAppUser"));
 const ProposalsPage = lazy(() => import("./components/pages/Propuestas"));
 const Dashboard = lazy(() => import("./components/dashboard/Dashboard")); // gráficos (Chart.js)
 const RegisterByActivist = lazy(() => import("./components/dashboard/RegisterByActivist")); // Google Maps
@@ -143,7 +142,11 @@ function AppRoutes() {
           <Route element={<PublicOnlyRoute />}>
             <Route path="/login" element={<Login />} />
             <Route path="/registro" element={<PublicRegister />} />
-            <Route path="/registro-app" element={<RegisterAppUser />} />
+            {/* Formulario viejo de cuenta: ahora es /registro con la cuenta activada. */}
+            <Route
+              path="/registro-app"
+              element={<Navigate to="/registro?cuenta=1" replace />}
+            />
           </Route>
           {/* 404 dentro del layout público: hereda Navbar y Footer */}
           <Route path="*" element={<NotFound />} />

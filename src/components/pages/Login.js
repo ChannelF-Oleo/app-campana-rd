@@ -184,7 +184,7 @@ function Login() {
 
         <div className="extra-links">
           <p>
-            ¿No tienes cuenta? <Link to="/registro-app">Regístrate aquí</Link>
+            ¿No tienes cuenta? <Link to="/registro?cuenta=1">Regístrate aquí</Link>
           </p>
         </div>
       </form>

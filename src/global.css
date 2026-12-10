@@ -5712,3 +5712,63 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus {
   background-color: var(--color-surface);
 }
+
+/* === Formulario público: interruptor "Quiero una cuenta" y foto === */
+.cuenta-toggle {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.25rem 1rem;
+  margin-bottom: 1.25rem;
+  background-color: var(--color-surface);
+}
+
+.cuenta-toggle .checkbox-group {
+  margin: 0.75rem 0;
+}
+
+.cuenta-toggle .checkbox-group label {
+  color: var(--color-text-main);
+  font-weight: 600;
+}
+
+.cuenta-toggle-ayuda {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+  color: var(--color-text-light);
+}
+
+.register-form .foto-input {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px dashed var(--color-border);
+  border-radius: 4px;
+  font-size: 0.95rem;
+  background-color: var(--color-surface);
+  color: var(--color-text-main);
+  cursor: pointer;
+}
+
+.register-form .foto-input::file-selector-button {
+  margin-right: 12px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background-color: var(--color-bg);
+  color: var(--color-text-main);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.register-form .foto-preview-wrapper {
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
+}
+
+.register-form .foto-preview-img {
+  width: 120px;
+  height: 120px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 2px solid var(--color-border);
+}

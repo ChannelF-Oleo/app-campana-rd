@@ -33,6 +33,21 @@ export function normalizarUbicacion(str) {
  */
 export const normalizarSubsector = normalizarUbicacion;
 
+/** Etiqueta de UI (gráficas y filtros) para quien no tiene zona. */
+export const ETIQUETA_SIN_ZONA = "Por Asignar";
+
+/**
+ * Zona útil de un registro, o "" si no tiene. El literal "Sin Asignar" lo
+ * escribía el trigger antiguo asignarZonaYRecinto cuando no encontraba el
+ * colegio: no es una zona real y se trata igual que vacío.
+ * @param {string} zona
+ * @returns {string}
+ */
+export function zonaEfectiva(zona) {
+  const z = String(zona || "").trim();
+  return z.toLowerCase() === "sin asignar" ? "" : z;
+}
+
 /** Todas las zonas de zonas.json, ordenadas alfabéticamente. */
 export const LISTA_ZONAS = zonas
   .map((z) => z.zona)
