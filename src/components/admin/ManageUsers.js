@@ -31,10 +31,16 @@ import {
   limpiarUbicacion,
   valorUbicacionFinal,
   normalizarUbicacion,
+  zonaEfectiva,
+  ETIQUETA_SIN_ZONA,
 } from "../../data/ubicacionElectoral";
 import UbicacionElectoralFields from "../ui/UbicacionElectoralFields";
 import { aFecha, enRangoFecha } from "../../utils/fechas";
 import DateRangeFilter from "../ui/DateRangeFilter";
+
+// Valor del filtro de zona para "sin zona" (vacía o el literal antiguo
+// "Sin Asignar"; ver zonaEfectiva). Solo UI, nunca se guarda.
+const FILTRO_SIN_ZONA = "__sin_zona__";
 
 // Inicializar Functions
 const functions = getFunctions();
@@ -489,7 +495,9 @@ function ManageUsers() {
           ...user,
           registrationCount: registrationCounts[user.uid] || 0,
           telefono: user.telefono || simp.telefono || "",
-          zona: user.zona || simp.zona || "",
+          // zonaEfectiva descarta el literal "Sin Asignar": así un usuario con
+          // ese texto toma la zona de su simpatizante y cae en "Por Asignar".
+          zona: zonaEfectiva(user.zona) || zonaEfectiva(simp.zona),
           sector: user.sector || simp.sector || "",
           subsector: user.subsector || simp.subsector || "",
           direccion: user.direccion || simp.direccion || "",
@@ -542,7 +550,10 @@ function ManageUsers() {
     setProgreso({ fase: "fotos", hechos: 0, total: filteredUsers.length });
     // Reflejar TODOS los filtros activos en el título y el nombre del archivo.
     const partes = [];
-    if (zonaFilter !== "todas") partes.push(zonaFilter);
+    if (zonaFilter !== "todas")
+      partes.push(
+        zonaFilter === FILTRO_SIN_ZONA ? ETIQUETA_SIN_ZONA : zonaFilter
+      );
     if (sectorFilter !== "todos") partes.push(sectorFilter);
     if (subsectorFilter !== "todos") partes.push(subsectorFilter);
     if (fechaDesde) partes.push(`desde ${fechaDesde}`);
@@ -606,7 +617,8 @@ function ManageUsers() {
       currentUsers = currentUsers.filter((user) => user.rol === roleFilter);
     }
     if (zonaFilter !== "todas") {
-      currentUsers = currentUsers.filter((user) => user.zona === zonaFilter);
+      const buscada = zonaFilter === FILTRO_SIN_ZONA ? "" : zonaFilter;
+      currentUsers = currentUsers.filter((user) => user.zona === buscada);
     }
     if (sectorFilter !== "todos") {
       currentUsers = currentUsers.filter((user) => user.sector === sectorFilter);
@@ -734,6 +746,7 @@ function ManageUsers() {
               {zona}
             </option>
           ))}
+          <option value={FILTRO_SIN_ZONA}>{ETIQUETA_SIN_ZONA}</option>
         </select>
         <select
           value={sectorFilter}

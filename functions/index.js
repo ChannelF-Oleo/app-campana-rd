@@ -260,18 +260,37 @@ const exigirAdmin = async (request) => {
 
 // Resuelve el uid del enlace de invitación (?ref=) en el SERVIDOR: el visitante
 // del formulario público no tiene sesión y las reglas no le dejan leer `users`.
+// Un enlace roto (usuario borrado, id mal copiado) NO bloquea el registro: se
+// registra como "Página Pública" y queda en el log.
+const ID_DOC_VALIDO = /^(?!\.\.?$)(?!__.*__$)[^/]{1,128}$/;
 const resolverInvitador = async (ref) => {
   const uid = texto(ref);
   if (!uid) return null;
-  if (uid.includes("/")) {
-    throw new HttpsError("invalid-argument", "El enlace de invitación no es válido.");
+  if (!ID_DOC_VALIDO.test(uid)) {
+    logger.warn(`Enlace de invitación con id inválido: ${JSON.stringify(uid.slice(0, 64))}`);
+    return null;
   }
-  const snap = await admin.firestore().collection("users").doc(uid).get();
-  if (!snap.exists) {
-    throw new HttpsError("invalid-argument", "El enlace de invitación no es válido.");
+  try {
+    const snap = await admin.firestore().collection("users").doc(uid).get();
+    if (!snap.exists) {
+      logger.warn(`Enlace de invitación de un usuario que no existe: ${uid}`);
+      return null;
+    }
+    const datos = snap.data();
+    return { uid: snap.id, email: datos.email || null, rol: datos.rol || "" };
+  } catch (error) {
+    logger.error("Error resolviendo el enlace de invitación:", error);
+    return null;
   }
-  const datos = snap.data();
-  return { uid: snap.id, email: datos.email || null, rol: datos.rol || "" };
+};
+
+// Coordenadas del mapa: solo se aceptan números finitos dentro de rango (si no,
+// GeoPoint lanza a mitad del alta). Devuelve los campos a guardar, o {}.
+const camposUbicacionMapa = (lat, lng) => {
+  const valida =
+    Number.isFinite(lat) && Number.isFinite(lng) &&
+    lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  return valida ? { lat, lng, ubicacion: new GeoPoint(lat, lng) } : {};
 };
 
 // Decodifica la foto (base64, con o sin prefijo data:) y verifica que sea una
@@ -296,20 +315,46 @@ const decodificarFoto = (fotoBase64) => {
 // Guarda la foto en `votantes_fotos/{cedula}.jpg` (mismo nombre que usa la
 // consola de admin, que AvatarFoto prueba primero). El token de descarga hace
 // que getDownloadURL funcione en el cliente con archivos subidos por el Admin SDK.
-const guardarFotoUsuario = async (cedulaNorm, foto) => {
+//
+// Con `sobrescribir: false` (altas públicas) NO reemplaza una foto que ya exista:
+// un visitante anónimo no puede cambiar la foto del padrón de otra persona.
+// Devuelve { fotoPath, escrita } (escrita=false si ya había una y se conservó).
+const guardarFotoUsuario = async (cedulaNorm, foto, { sobrescribir }) => {
   const fotoPath = `votantes_fotos/${cedulaNorm}.jpg`;
-  await admin
-    .storage()
-    .bucket()
-    .file(fotoPath)
-    .save(foto.buffer, {
-      resumable: false,
-      contentType: foto.contentType,
-      metadata: {
-        metadata: { firebaseStorageDownloadTokens: crypto.randomUUID() },
-      },
-    });
-  return fotoPath;
+  const opciones = {
+    resumable: false,
+    contentType: foto.contentType,
+    metadata: {
+      metadata: { firebaseStorageDownloadTokens: crypto.randomUUID() },
+    },
+  };
+  // ifGenerationMatch: 0 = solo crear si el archivo no existe (atómico).
+  if (!sobrescribir) opciones.preconditionOpts = { ifGenerationMatch: 0 };
+  try {
+    await admin.storage().bucket().file(fotoPath).save(foto.buffer, opciones);
+    return { fotoPath, escrita: true };
+  } catch (error) {
+    if (!sobrescribir && (error.code === 412 || error.code === "412")) {
+      return { fotoPath, escrita: false };
+    }
+    throw error;
+  }
+};
+
+const borrarFoto = (fotoPath) =>
+  admin.storage().bucket().file(fotoPath).delete().catch((error) => {
+    logger.error(`No se pudo borrar la foto ${fotoPath} al deshacer un alta:`, error);
+  });
+
+// Rellena solo los campos vacíos del simpatizante existente (alta pública): un
+// visitante no puede reescribir los datos que cargó un activista.
+const soloCamposVacios = (existente, nuevos) => {
+  const resultado = {};
+  for (const [campo, valor] of Object.entries(nuevos)) {
+    const actual = existente[campo];
+    if (actual === undefined || actual === null || actual === "") resultado[campo] = valor;
+  }
+  return resultado;
 };
 
 /**
@@ -321,8 +366,14 @@ const guardarFotoUsuario = async (cedulaNorm, foto) => {
  * @param {string} opciones.metodoRegistro  "admin" | "publico" | "enlace".
  * @param {string} opciones.registradoPor   Valor de `registradoPor` del simpatizante nuevo.
  * @param {?object} opciones.invitador      Resultado de resolverInvitador, o null.
+ * @param {boolean} opciones.esAdmin        true si lo crea un admin autenticado.
+ *   Las altas públicas (anónimas) no revelan nombres, no sobrescriben la foto
+ *   existente ni los datos de un simpatizante ya registrado.
  */
-const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor, invitador }) => {
+const crearUsuarioCompleto = async (
+  datos,
+  { rol, metodoRegistro, registradoPor, invitador, esAdmin }
+) => {
   const nombre = texto(datos.nombre);
   const telefono = texto(datos.telefono);
   const password = typeof datos.password === "string" ? datos.password : "";
@@ -350,7 +401,11 @@ const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor,
 
   // Validaciones ANTES de tocar Storage o Auth.
   const existente = await buscarUsuarioPorCedula(cedulaNorm);
-  if (existente) throw errorCedulaDuplicada(existente);
+  if (existente) {
+    throw esAdmin
+      ? errorCedulaDuplicada(existente)
+      : new HttpsError("already-exists", "Ya existe una cuenta con esta cédula.");
+  }
   try {
     await admin.auth().getUserByEmail(authEmail);
     throw new HttpsError(
@@ -364,8 +419,6 @@ const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor,
     }
     if (error.code !== "auth/user-not-found") throw error;
   }
-
-  const fotoPath = await guardarFotoUsuario(cedulaNorm, foto);
 
   const userRecord = await admin.auth().createUser({
     email: authEmail,
@@ -386,14 +439,19 @@ const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor,
     colegioElectoral: texto(datos.colegioElectoral),
     provincia: texto(datos.provincia),
     municipio: texto(datos.municipio),
+    ...camposUbicacionMapa(datos.lat, datos.lng),
   };
-  if (typeof datos.lat === "number" && typeof datos.lng === "number") {
-    perfilSimpatizante.lat = datos.lat;
-    perfilSimpatizante.lng = datos.lng;
-    perfilSimpatizante.ubicacion = new GeoPoint(datos.lat, datos.lng);
-  }
 
+  // Todo lo que sigue se deshace si falla algún paso, para no dejar una cuenta
+  // a medias que además bloquearía el reintento ("ya existe esa cédula").
+  let fotoEscrita = null;
+  let perfilCreado = false;
   try {
+    const { fotoPath, escrita } = await guardarFotoUsuario(cedulaNorm, foto, {
+      sobrescribir: esAdmin,
+    });
+    if (escrita) fotoEscrita = fotoPath;
+
     const userData = {
       uid: userRecord.uid,
       nombre,
@@ -416,30 +474,38 @@ const crearUsuarioCompleto = async (datos, { rol, metodoRegistro, registradoPor,
       }
     }
     await db.collection("users").doc(userRecord.uid).set(userData);
-  } catch (error) {
-    // Sin perfil la cuenta queda inservible: deshacemos el alta en Auth.
-    await admin.auth().deleteUser(userRecord.uid).catch(() => {});
-    throw error;
-  }
+    perfilCreado = true;
 
-  // Simpatizante vinculado (unidos por cédula/UID). Si la cédula ya existía, se
-  // completa y vincula SIN cambiar quién la registró (no se roba el crédito).
-  const simpRef = db.collection("simpatizantes");
-  const simp = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
-  if (simp.empty) {
-    await simpRef.add({
-      ...perfilSimpatizante,
-      usuarioId: userRecord.uid,
-      esUsuarioInterno: true,
-      registradoPor,
-      registradoPorEmail: invitador ? invitador.email : null,
-      fechaRegistro: FieldValue.serverTimestamp(),
-    });
-  } else {
-    await simp.docs[0].ref.set(
-      { ...perfilSimpatizante, usuarioId: userRecord.uid, esUsuarioInterno: true },
-      { merge: true }
-    );
+    // Simpatizante vinculado (unidos por cédula/UID). Si la cédula ya existía, se
+    // vincula SIN cambiar quién la registró (no se roba el crédito).
+    const simpRef = db.collection("simpatizantes");
+    const simp = await simpRef.where("cedula", "==", cedulaNorm).limit(1).get();
+    const vinculo = { usuarioId: userRecord.uid, esUsuarioInterno: true };
+    if (simp.empty) {
+      await simpRef.add({
+        ...perfilSimpatizante,
+        ...vinculo,
+        registradoPor,
+        registradoPorEmail: invitador ? invitador.email : null,
+        fechaRegistro: FieldValue.serverTimestamp(),
+      });
+    } else {
+      const actual = simp.docs[0].data();
+      // El admin puede corregir los datos; el alta pública solo completa los
+      // vacíos, y nunca cambia un correo real por el sintético.
+      const cambios = esAdmin ? { ...perfilSimpatizante } : soloCamposVacios(actual, perfilSimpatizante);
+      if (!emailReal && actual.email && !esEmailSintetico(actual.email)) {
+        delete cambios.email;
+      }
+      await simp.docs[0].ref.set({ ...cambios, ...vinculo }, { merge: true });
+    }
+  } catch (error) {
+    if (perfilCreado) {
+      await db.collection("users").doc(userRecord.uid).delete().catch(() => {});
+    }
+    await admin.auth().deleteUser(userRecord.uid).catch(() => {});
+    if (fotoEscrita) await borrarFoto(fotoEscrita);
+    throw error;
   }
 
   // El correo de bienvenida lo envía el trigger sendWelcomeEmailToUser.
@@ -473,6 +539,7 @@ exports.createUserAdmin = onCall(async (request) => {
       metodoRegistro: "admin",
       registradoPor: "Admin Console",
       invitador: null,
+      esAdmin: true,
     });
     return {
       success: true,
@@ -501,6 +568,7 @@ exports.registerAppUser = onCall(async (request) => {
       metodoRegistro: invitador ? "enlace" : "publico",
       registradoPor: invitador ? invitador.uid : "Página Pública",
       invitador,
+      esAdmin: false,
     });
     return { success: true, uid, email: authEmail };
   } catch (error) {
@@ -656,11 +724,7 @@ exports.registerSimpatizante = onCall(async (request) => {
       recinto: texto(data.recinto),
       colegioElectoral: texto(data.colegioElectoral),
     };
-    if (typeof data.lat === "number" && typeof data.lng === "number") {
-      payload.lat = data.lat;
-      payload.lng = data.lng;
-      payload.ubicacion = new GeoPoint(data.lat, data.lng);
-    }
+    Object.assign(payload, camposUbicacionMapa(data.lat, data.lng));
     if (usuarioId) payload.usuarioId = usuarioId;
 
     // ¿Ya existe un simpatizante con esta cédula?

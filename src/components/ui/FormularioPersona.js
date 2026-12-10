@@ -8,7 +8,7 @@
 //   - <CamposPersona />: los campos. Con `conCuenta` añade correo, foto
 //     (obligatoria) y contraseña, que solo hacen falta para crear un usuario.
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { httpsCallable } from "firebase/functions";
 import { functions } from "../../firebase";
 import {
@@ -53,6 +53,11 @@ export const formatearCedula = (valor) => {
 // data:) para enviarla dentro de la llamada a la Cloud Function.
 export const fotoABase64 = async (file) => {
   const comprimida = await comprimirImagen(file);
+  // comprimirImagen devuelve el original si el navegador no puede decodificarlo
+  // (p. ej. HEIC en Chrome/Android): avisamos antes de enviar el formulario.
+  if (!["image/jpeg", "image/png"].includes(comprimida.type)) {
+    throw new Error("La foto debe ser una imagen JPG o PNG.");
+  }
   const dataUrl = await new Promise((resolve, reject) => {
     const lector = new FileReader();
     lector.onload = () => resolve(lector.result);
@@ -70,6 +75,9 @@ export function useFormularioPersona() {
   const [isSearching, setIsSearching] = useState(false);
   // Aviso del autocompletado desde el padrón ({ message, type }).
   const [avisoPadron, setAvisoPadron] = useState(null);
+  // Nombre/teléfono que puso el padrón, para borrarlos si cambia la cédula y no
+  // registrar a otra persona con el nombre de la búsqueda anterior.
+  const autollenadoRef = useRef({ nombre: "", telefono: "" });
 
   // Revoca la URL de preview al cambiar de foto o al desmontar (evita fugas).
   useEffect(() => {
@@ -94,11 +102,14 @@ export function useFormularioPersona() {
       const result = await searchVotanteCallable({ cedula: cedulaFormateada });
       const { found, data } = result.data;
       if (found) {
+        const nombre = data.nombre || "";
+        const telefono = data.telefono || "";
         setValores((prev) => ({
           ...prev,
-          nombre: data.nombre || prev.nombre,
-          telefono: data.telefono || prev.telefono,
+          nombre: nombre || prev.nombre,
+          telefono: telefono || prev.telefono,
         }));
+        autollenadoRef.current = { nombre, telefono };
         setAvisoPadron({ message: "Datos cargados desde el padrón.", type: "success" });
       } else {
         setAvisoPadron({
@@ -117,7 +128,20 @@ export function useFormularioPersona() {
   const setCedula = useCallback(
     (valor) => {
       const formateada = formatearCedula(valor);
-      setValores((prev) => ({ ...prev, cedula: formateada }));
+      const auto = autollenadoRef.current;
+      if (formateada !== valores.cedula) {
+        autollenadoRef.current = { nombre: "", telefono: "" };
+      }
+      setValores((prev) => {
+        if (prev.cedula === formateada) return prev;
+        return {
+          ...prev,
+          cedula: formateada,
+          // Lo que vino del padrón para la cédula anterior ya no aplica.
+          nombre: auto.nombre && prev.nombre === auto.nombre ? "" : prev.nombre,
+          telefono: auto.telefono && prev.telefono === auto.telefono ? "" : prev.telefono,
+        };
+      });
       if (
         normalizarCedula(formateada).length === CEDULA_LONGITUD &&
         validarCedula(formateada)
@@ -125,7 +149,7 @@ export function useFormularioPersona() {
         buscarEnPadron(formateada);
       }
     },
-    [buscarEnPadron]
+    [buscarEnPadron, valores.cedula]
   );
 
   const setFoto = useCallback((file) => {
@@ -141,6 +165,7 @@ export function useFormularioPersona() {
     setUbicacion(UBICACION_INICIAL);
     setFoto(null);
     setAvisoPadron(null);
+    autollenadoRef.current = { nombre: "", telefono: "" };
   }, [setFoto]);
 
   /**
@@ -296,7 +321,7 @@ export function CamposPersona({ form, conCuenta, disabled, etiquetaPassword }) {
             <input
               type="file"
               id="foto"
-              accept="image/*"
+              accept="image/jpeg,image/png"
               onChange={(e) => form.setFoto(e.target.files[0])}
               required
               disabled={bloqueado}

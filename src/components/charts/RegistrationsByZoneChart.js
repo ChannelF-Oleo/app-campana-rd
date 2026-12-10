@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { db } from "../../firebase";
 import { collection, query, where, onSnapshot } from "firebase/firestore";
 import ScrollableBar from "./ScrollableBar";
+import { zonaEfectiva, ETIQUETA_SIN_ZONA } from "../../data/ubicacionElectoral";
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -80,7 +81,7 @@ function RegistrationsByZoneChart({ filterUserIds }) {
 
         snapshot.docs.forEach((doc) => {
           const data = doc.data();
-          const zona = data.zona || "Por Asignar";
+          const zona = zonaEfectiva(data.zona) || ETIQUETA_SIN_ZONA;
           countsByZone[zona] = (countsByZone[zona] || 0) + 1;
         });
 
