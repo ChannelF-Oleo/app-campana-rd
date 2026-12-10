@@ -466,18 +466,33 @@ const crearUsuarioCompleto = async (
       ? errorCedulaDuplicada(existente)
       : new HttpsError("already-exists", "Ya existe una cuenta con esta cédula.");
   }
+  let previo = null;
   try {
-    await admin.auth().getUserByEmail(authEmail);
-    throw new HttpsError(
-      "already-exists",
-      emailReal ? "Ese correo ya pertenece a otra cuenta." : "Ya existe una cuenta con esa cédula."
-    );
+    previo = await admin.auth().getUserByEmail(authEmail);
   } catch (error) {
-    if (error instanceof HttpsError) throw error;
     if (error.code === "auth/invalid-email") {
       throw new HttpsError("invalid-argument", "El correo no es válido.");
     }
     if (error.code !== "auth/user-not-found") throw error;
+  }
+  if (previo) {
+    // Cuenta huérfana de "entrar con Google" sin perfil (solo proveedores
+    // externos y sin doc en `users`): no es una cuenta de la plataforma,
+    // AuthContext la expulsa. Si no se borra, quien probó con Google primero
+    // ya no puede darse de alta con su correo.
+    const proveedores = previo.providerData || [];
+    const soloFederado =
+      proveedores.length > 0 &&
+      proveedores.every((p) => p.providerId && p.providerId !== "password");
+    const tienePerfil = (await db.collection("users").doc(previo.uid).get()).exists;
+    if (!soloFederado || tienePerfil) {
+      throw new HttpsError(
+        "already-exists",
+        emailReal ? "Ese correo ya pertenece a otra cuenta." : "Ya existe una cuenta con esa cédula."
+      );
+    }
+    logger.info(`Borrando cuenta Auth huérfana (sin perfil) de ${authEmail}: ${previo.uid}`);
+    await admin.auth().deleteUser(previo.uid);
   }
   // Se cuenta después de los chequeos de duplicado: un "ya existe" no gasta
   // el cupo de la conexión (wifi compartido en jornadas).

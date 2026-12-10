@@ -86,6 +86,20 @@ export const AuthProvider = ({ children }) => {
             setAuthNotice(
               "Tu cuenta no está registrada en la plataforma. Pide tu alta a un administrador o regístrate con tu enlace de invitación."
             );
+            // Se borra la cuenta de Auth recién creada por el popup (solo si
+            // es únicamente de Google/externa): si quedara, su correo
+            // bloquearía el alta posterior ("ese correo ya pertenece a otra
+            // cuenta"). El servidor también limpia huérfanas al dar de alta.
+            const soloFederado =
+              firebaseUser.providerData.length > 0 &&
+              firebaseUser.providerData.every((p) => p.providerId !== "password");
+            if (soloFederado) {
+              try {
+                await firebaseUser.delete();
+              } catch (deleteError) {
+                console.warn("No se pudo borrar la cuenta sin perfil:", deleteError);
+              }
+            }
             await signOut(auth);
             setUser(null);
           }
