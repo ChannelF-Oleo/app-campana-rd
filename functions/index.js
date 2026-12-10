@@ -513,7 +513,6 @@ const crearUsuarioCompleto = async (
   const db = admin.firestore();
 
   // Validaciones ANTES de tocar Storage o Auth.
-  if (!esAdmin) await limitarAltasPorIp(request);
   const existente = await buscarUsuarioPorCedula(cedulaNorm);
   if (existente) {
     throw esAdmin
@@ -533,6 +532,9 @@ const crearUsuarioCompleto = async (
     }
     if (error.code !== "auth/user-not-found") throw error;
   }
+  // Se cuenta después de los chequeos de duplicado: un "ya existe" no gasta
+  // el cupo de la conexión (wifi compartido en jornadas).
+  if (!esAdmin) await limitarAltasPorIp(request);
 
   const userRecord = await admin.auth().createUser({
     email: authEmail,
@@ -876,12 +878,17 @@ exports.registerSimpatizante = onCall(async (request) => {
       // fechaRegistro y quién lo registró (no se re-cuenta ni se roba el crédito).
       // Sin sesión solo se completan los campos vacíos: un visitante anónimo
       // no puede reescribir los datos que cargó un activista.
-      const cambios = request.auth ? payload : soloCamposVacios(dup.docs[0].data(), payload);
+      // Con sesión, lo que se deja en blanco tampoco borra lo que ya había.
+      const cambios = request.auth
+        ? Object.fromEntries(Object.entries(payload).filter(([, v]) => v !== ""))
+        : soloCamposVacios(dup.docs[0].data(), payload);
       await dup.docs[0].ref.set(cambios, { merge: true });
       return {
         success: true,
         updated: true,
-        message: "Usuario ya registrado, se actualizarán los datos.",
+        message: request.auth
+          ? "Usuario ya registrado, se actualizarán los datos."
+          : "Esta cédula ya estaba registrada. Si necesitas corregir tus datos, contacta a tu coordinador.",
       };
     }
 
