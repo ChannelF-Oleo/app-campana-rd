@@ -38,6 +38,15 @@ import UbicacionElectoralFields from "../ui/UbicacionElectoralFields";
 import { aFecha, enRangoFecha } from "../../utils/fechas";
 import DateRangeFilter from "../ui/DateRangeFilter";
 
+// Campos de ubicación que se copian del usuario a su simpatizante al editar.
+const CAMPOS_UBICACION_SIMP = [
+  "zona",
+  "sector",
+  "subsector",
+  "recinto",
+  "colegioElectoral",
+];
+
 // Valor del filtro de zona para "sin zona" (vacía o el literal antiguo
 // "Sin Asignar"; ver zonaEfectiva). Solo UI, nunca se guarda.
 const FILTRO_SIN_ZONA = "__sin_zona__";
@@ -471,8 +480,16 @@ function ManageUsers() {
       // zona, dirección). Los usuarios existentes no tienen estos campos en su
       // propio doc, así que se toman del simpatizante con la misma cédula.
       const datosSimpPorCedula = {};
+      // Ids de los simpatizantes de cada persona (por cédula y por usuarioId):
+      // al editar la ubicación de un usuario hay que copiarla también ahí,
+      // porque las gráficas del Dashboard leen `simpatizantes`, no `users`.
+      const simpIdsPorCedula = {};
+      const simpIdsPorUsuario = {};
       simpatizantesSnapshot.forEach((doc) => {
         const data = doc.data();
+        const cedSimp = normalizarCedula(data.cedula);
+        if (cedSimp) (simpIdsPorCedula[cedSimp] ||= []).push(doc.id);
+        if (data.usuarioId) (simpIdsPorUsuario[data.usuarioId] ||= []).push(doc.id);
         const registeredBy = data.registradoPor;
         if (registeredBy)
           registrationCounts[registeredBy] =
@@ -490,9 +507,16 @@ function ManageUsers() {
       });
 
       usersList = usersList.map((user) => {
-        const simp = datosSimpPorCedula[normalizarCedula(user.cedula)] || {};
+        const ced = normalizarCedula(user.cedula);
+        const simp = datosSimpPorCedula[ced] || {};
         return {
           ...user,
+          simpatizanteIds: Array.from(
+            new Set([
+              ...((ced && simpIdsPorCedula[ced]) || []),
+              ...(simpIdsPorUsuario[user.uid] || []),
+            ])
+          ),
           registrationCount: registrationCounts[user.uid] || 0,
           telefono: user.telefono || simp.telefono || "",
           // zonaEfectiva descarta el literal "Sin Asignar": así un usuario con
@@ -688,6 +712,36 @@ function ManageUsers() {
       };
 
       await updateDoc(userDocRef, dataToUpdate);
+
+      // La misma ubicación va al simpatizante vinculado: la gráfica de zonas
+      // (y las de sector/subsector) cuentan simpatizantes. Antes solo se
+      // guardaba en `users` y la zona asignada aquí nunca llegaba al
+      // Dashboard. Solo campos con valor: un perfil antiguo sin ubicación no
+      // borra la que sí tiene el simpatizante.
+      const ubicacionSimp = Object.fromEntries(
+        CAMPOS_UBICACION_SIMP.map((campo) => [campo, dataToUpdate[campo]]).filter(
+          ([, valor]) => valor
+        )
+      );
+      const simpIds = editingUser?.simpatizanteIds || [];
+      if (simpIds.length && Object.keys(ubicacionSimp).length) {
+        const resultados = await Promise.allSettled(
+          simpIds.map((id) =>
+            updateDoc(doc(db, "simpatizantes", id), ubicacionSimp)
+          )
+        );
+        const fallos = resultados.filter((r) => r.status === "rejected");
+        if (fallos.length) {
+          console.error("No se pudo copiar la ubicación al simpatizante:", fallos);
+          alert(
+            "Usuario actualizado, pero no se pudo copiar la ubicación a su registro de simpatizante: la gráfica de zonas no reflejará el cambio."
+          );
+          handleCloseModal();
+          fetchUsersAndMetrics();
+          return;
+        }
+      }
+
       alert("Usuario actualizado con éxito.");
       handleCloseModal();
       fetchUsersAndMetrics();
