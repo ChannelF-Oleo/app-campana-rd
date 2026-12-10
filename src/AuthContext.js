@@ -5,16 +5,16 @@ import {
   doc,
   getDoc,
   updateDoc,
-  setDoc,
   serverTimestamp,
 } from "firebase/firestore";
-import { ROL_MULTIPLICADOR } from "./constants";
 
 const AuthContext = createContext({
   user: null,
   isAuthenticated: false,
   isLoading: true,
   logout: () => {},
+  authNotice: "",
+  clearAuthNotice: () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -22,6 +22,8 @@ export const useAuth = () => useContext(AuthContext);
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  // Aviso para la pantalla de login (p.ej. se entró con Google sin tener cuenta).
+  const [authNotice, setAuthNotice] = useState("");
 
   // --- 1. LÓGICA DE ACTIVIDAD (Heartbeat) ---
   useEffect(() => {
@@ -75,36 +77,31 @@ export const AuthProvider = ({ children }) => {
               });
             }
           } else {
-            // --- USUARIO NUEVO ---
-            // Intentamos crear el perfil automáticamente
-            const newUserProfile = {
-              uid: firebaseUser.uid,
-              nombre: firebaseUser.displayName || "Activista Google",
-              email: firebaseUser.email,
-              rol: ROL_MULTIPLICADOR, // Rol por defecto
-              cedula: null,
-              fechaRegistro: new Date().toISOString(),
-              metodoRegistro: "Google Auth Automático",
-            };
-
-            try {
-              // Creamos el documento en Firestore
-              await setDoc(userDocRef, newUserProfile);
-              // Actualizamos el estado con el perfil creado
-              setUser(newUserProfile);
-            } catch (createError) {
-              console.error("Error creando perfil de Google:", createError);
-
-              // --- FALLBACK ROBUSTO (Para evitar crash en Dashboard) ---
-              // Si falla la escritura (ej. por permisos), cargamos un usuario temporal seguro en memoria
-              setUser({
-                uid: firebaseUser.uid,
-                email: firebaseUser.email,
-                rol: "invitado", // Rol seguro
-                nombre: firebaseUser.displayName || "Usuario Google", // Evita error .split()
-                fechaRegistro: new Date().toISOString(), // Evita error de fecha
-              });
+            // --- SIN PERFIL ---
+            // Las cuentas solo se crean desde los formularios de alta (admin,
+            // registro público, enlace de invitación), que exigen cédula y
+            // foto. Entrar con Google sin perfil ya NO crea uno: antes eso
+            // dejaba usuarios sin cédula y sin zona. Se cierra la sesión.
+            console.warn("Sesión sin perfil en users:", firebaseUser.uid);
+            setAuthNotice(
+              "Tu cuenta no está registrada en la plataforma. Pide tu alta a un administrador o regístrate con tu enlace de invitación."
+            );
+            // Se borra la cuenta de Auth recién creada por el popup (solo si
+            // es únicamente de Google/externa): si quedara, su correo
+            // bloquearía el alta posterior ("ese correo ya pertenece a otra
+            // cuenta"). El servidor también limpia huérfanas al dar de alta.
+            const soloFederado =
+              firebaseUser.providerData.length > 0 &&
+              firebaseUser.providerData.every((p) => p.providerId !== "password");
+            if (soloFederado) {
+              try {
+                await firebaseUser.delete();
+              } catch (deleteError) {
+                console.warn("No se pudo borrar la cuenta sin perfil:", deleteError);
+              }
             }
+            await signOut(auth);
+            setUser(null);
           }
         } else {
           setUser(null);
@@ -127,7 +124,16 @@ export const AuthProvider = ({ children }) => {
     setIsLoading(false);
   };
 
-  const value = { user, isAuthenticated: !!user, isLoading, logout };
+  const clearAuthNotice = () => setAuthNotice("");
+
+  const value = {
+    user,
+    isAuthenticated: !!user,
+    isLoading,
+    logout,
+    authNotice,
+    clearAuthNotice,
+  };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

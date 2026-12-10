@@ -49,15 +49,11 @@ service cloud.firestore {
       // 2. NUEVO: Consultas donde filtro por "liderAsignado == mi ID"
       allow list: if isAdmin() || isAssignedToMe();
 
-      // CREAR: solo el perfil por defecto que escribe AuthContext (Login
-      // Google): rol multiplicador, sin cédula y sin campos de jerarquía. Los
-      // demás perfiles los crean las Cloud Functions (Admin SDK). Sin esto,
-      // cualquiera podía crear su cuenta y escribirse rol 'admin'.
-      allow create: if isOwner(userId)
-                    && request.resource.data.keys().hasOnly(
-                         ['uid', 'nombre', 'email', 'rol', 'cedula', 'fechaRegistro', 'metodoRegistro'])
-                    && request.resource.data.rol == 'multiplicador'
-                    && request.resource.data.get('cedula', null) == null;
+      // CREAR: nadie desde el cliente. Los perfiles los crean las Cloud
+      // Functions (Admin SDK) con cédula y foto obligatorias. Antes se permitía
+      // el perfil por defecto del login con Google (sin cédula), que dejaba
+      // usuarios sin cédula ni zona.
+      allow create: if false;
       
       // ACTUALIZAR: Admin (todo) o Dueño (campos limitados).
       allow update: if isAdmin() 

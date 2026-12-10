@@ -12,9 +12,6 @@ const { FieldValue, GeoPoint } = require("firebase-admin/firestore");
 const crypto = require("crypto");
 const { Resend } = require("resend");
 
-// Importación específica para Triggers de Auth (Aún usan v1)
-const { user } = require("firebase-functions/v1/auth");
-
 // Importar plantillas de email
 const {
   getSimpatizanteWelcomeTemplate,
@@ -73,64 +70,14 @@ const resendApiKey = defineSecret("RESEND_API_KEY");
 let resendClient;
 
 // =========================================================================
-// 1. AUTH TRIGGER: CREAR PERFIL AUTOMÁTICO Y ENVIAR CORREO DE BIENVENIDA
+// 1. (ELIMINADO) createProfileForProvider
+// Creaba un perfil multiplicador con cédula null al entrar con Google por
+// primera vez: era el origen de los usuarios sin cédula ni zona. Ahora las
+// cuentas solo nacen en createUserAdmin/registerAppUser (cédula y foto
+// obligatorias) y AuthContext cierra la sesión de quien no tenga perfil.
+// Tras desplegar, borrarlo de producción:
+//   firebase functions:delete createProfileForProvider --region us-central1 --project politicard-cfd
 // =========================================================================
-exports.createProfileForProvider = user().onCreate(async (userRecord) => {
-  // Solo para proveedores externos (Google/Apple). Las cuentas con contraseña
-  // las crean createUserAdmin/registerAppUser, que escriben el perfil completo;
-  // si este trigger se adelantaba, dejaba un "Usuario Sin Nombre" y un correo
-  // de bienvenida de más.
-  const esFederado = (userRecord.providerData || []).some(
-    (p) => p.providerId && p.providerId !== "password"
-  );
-  if (!esFederado) return;
-
-  const db = admin.firestore();
-  const userRef = db.collection("users").doc(userRecord.uid);
-
-  try {
-    const userData = {
-      uid: userRecord.uid,
-      nombre: userRecord.displayName || "Usuario Sin Nombre",
-      email: userRecord.email,
-      fotoUrl: userRecord.photoURL || null,
-      rol: "multiplicador", // Rol por defecto
-      cedula: null,
-      registrationCount: 0, // Inicializamos contador
-      createdAt: FieldValue.serverTimestamp(),
-      lastActivity: FieldValue.serverTimestamp(),
-      metodoRegistro: "google",
-    };
-
-    // Anti-carrera: este trigger (onCreate de Auth) puede ejecutarse en paralelo
-    // con createUserAdmin, que escribe el mismo doc con la cédula/rol correctos.
-    // Con una transacción, si el doc ya existe (p.ej. lo creó createUserAdmin)
-    // NO lo tocamos; y si otro flujo lo escribe entre la lectura y el commit,
-    // Firestore reintenta la transacción y vuelve a ver que ya existe. Así el
-    // trigger nunca pisa la cédula con null.
-    const created = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(userRef);
-      if (snap.exists) return false;
-      tx.set(userRef, userData);
-      return true;
-    });
-
-    if (created) {
-      logger.info(`Perfil creado automáticamente para: ${userRecord.email}`);
-      // Correo de bienvenida SOLO si este trigger realmente creó el perfil
-      // (evita el correo duplicado cuando createUserAdmin ya lo creó y notificó).
-      if (userRecord.email) {
-        try {
-          await sendUserWelcomeEmail(userRecord.email, userData.nombre, userData.rol);
-        } catch (mailError) {
-          logger.error(`Perfil creado, pero falló el correo a ${userRecord.email}:`, mailError);
-        }
-      }
-    }
-  } catch (error) {
-    logger.error("Error creando perfil automático:", error);
-  }
-});
 
 // =========================================================================
 // 2. SCHEDULER: CERRAR SESIONES INACTIVAS (>1 Hora)
@@ -519,18 +466,33 @@ const crearUsuarioCompleto = async (
       ? errorCedulaDuplicada(existente)
       : new HttpsError("already-exists", "Ya existe una cuenta con esta cédula.");
   }
+  let previo = null;
   try {
-    await admin.auth().getUserByEmail(authEmail);
-    throw new HttpsError(
-      "already-exists",
-      emailReal ? "Ese correo ya pertenece a otra cuenta." : "Ya existe una cuenta con esa cédula."
-    );
+    previo = await admin.auth().getUserByEmail(authEmail);
   } catch (error) {
-    if (error instanceof HttpsError) throw error;
     if (error.code === "auth/invalid-email") {
       throw new HttpsError("invalid-argument", "El correo no es válido.");
     }
     if (error.code !== "auth/user-not-found") throw error;
+  }
+  if (previo) {
+    // Cuenta huérfana de "entrar con Google" sin perfil (solo proveedores
+    // externos y sin doc en `users`): no es una cuenta de la plataforma,
+    // AuthContext la expulsa. Si no se borra, quien probó con Google primero
+    // ya no puede darse de alta con su correo.
+    const proveedores = previo.providerData || [];
+    const soloFederado =
+      proveedores.length > 0 &&
+      proveedores.every((p) => p.providerId && p.providerId !== "password");
+    const tienePerfil = (await db.collection("users").doc(previo.uid).get()).exists;
+    if (!soloFederado || tienePerfil) {
+      throw new HttpsError(
+        "already-exists",
+        emailReal ? "Ese correo ya pertenece a otra cuenta." : "Ya existe una cuenta con esa cédula."
+      );
+    }
+    logger.info(`Borrando cuenta Auth huérfana (sin perfil) de ${authEmail}: ${previo.uid}`);
+    await admin.auth().deleteUser(previo.uid);
   }
   // Se cuenta después de los chequeos de duplicado: un "ya existe" no gasta
   // el cupo de la conexión (wifi compartido en jornadas).
