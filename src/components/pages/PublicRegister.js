@@ -162,6 +162,12 @@ function PublicRegister() {
         trackCampaignEvents.registerSimpatizante();
         try {
           await signInWithEmailAndPassword(auth, result.data.email, datos.password);
+          if (result.data.fotoConservada) {
+            // Ya había una foto para esta cédula: el servidor la conserva.
+            window.alert(
+              "Tu cuenta fue creada. Ya teníamos una foto registrada para tu cédula y se mantuvo; si quieres cambiarla, pídeselo a un administrador."
+            );
+          }
           navigate("/dashboard");
         } catch (loginError) {
           console.error("Cuenta creada, pero falló el inicio de sesión:", loginError);

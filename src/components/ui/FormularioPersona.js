@@ -58,6 +58,11 @@ export const fotoABase64 = async (file) => {
   if (!["image/jpeg", "image/png"].includes(comprimida.type)) {
     throw new Error("La foto debe ser una imagen JPG o PNG.");
   }
+  // Mismo límite que el servidor (FOTO_MAX_BYTES): si no se pudo comprimir y la
+  // original es enorme, avisamos aquí en vez de fallar tras enviar.
+  if (comprimida.size > 3 * 1024 * 1024) {
+    throw new Error("La foto es demasiado grande (máx. 3 MB). Prueba con otra imagen.");
+  }
   const dataUrl = await new Promise((resolve, reject) => {
     const lector = new FileReader();
     lector.onload = () => resolve(lector.result);
