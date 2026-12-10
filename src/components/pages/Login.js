@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { useAuth } from "../../AuthContext";
 import { Link, useNavigate } from "react-router-dom";
 import { auth, functions } from "../../firebase"; // Importamos functions
 import { httpsCallable } from "firebase/functions"; // Importamos httpsCallable
@@ -18,10 +19,13 @@ function Login() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  // Aviso de AuthContext: se entró (p.ej. con Google) sin tener cuenta.
+  const { authNotice, clearAuthNotice } = useAuth();
 
   const handleLogin = async (e) => {
     e.preventDefault();
     setError("");
+    clearAuthNotice();
     setLoading(true);
 
     let userEmailForAuth = "";
@@ -84,6 +88,7 @@ function Login() {
   // --- Login con Google ---
   const handleGoogleLogin = async () => {
     setError("");
+    clearAuthNotice();
     setLoading(true);
     const provider = new GoogleAuthProvider();
     try {
@@ -132,6 +137,7 @@ function Login() {
       <form className="login-form" onSubmit={handleLogin}>
         <h2>Acceso de Miembros</h2>
         {error && <p className="error-message">{error}</p>}
+        {!error && authNotice && <p className="error-message">{authNotice}</p>}
 
         <div className="input-group">
           <label htmlFor="identifier">Correo Electrónico o Cédula</label>
