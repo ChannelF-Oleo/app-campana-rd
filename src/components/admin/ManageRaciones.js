@@ -220,6 +220,30 @@ function imprimirDocumentoDistribucion(usuarios) {
     })
     .join("");
 
+  // Totales por tipo (para que los repartidores sepan cuánto cargar al camión).
+  const totales = {};
+  usuarios.forEach((u) => {
+    (Array.isArray(u.raciones) ? u.raciones : []).forEach((r) => {
+      if (r && r.tipo && Number(r.cantidad) > 0) {
+        totales[r.tipo] = (totales[r.tipo] || 0) + Number(r.cantidad);
+      }
+    });
+  });
+  const PLURAL = { saco: "Sacos", canasta: "Canastas", bono: "Bonos" };
+  // Orden fijo (saco, canasta, bono) y luego cualquier otro que apareciera.
+  const tiposOrden = [
+    ...TIPOS_REGALO.filter((t) => totales[t]),
+    ...Object.keys(totales).filter((t) => !TIPOS_REGALO.includes(t)),
+  ];
+  const filasTotales = tiposOrden
+    .map(
+      (t) =>
+        `<tr><td>Total ${escapar(PLURAL[t] || t)}</td><td class="num">${
+          totales[t]
+        }</td></tr>`
+    )
+    .join("");
+
   const fecha = new Date().toLocaleDateString("es-DO", {
     day: "2-digit",
     month: "2-digit",
@@ -239,7 +263,13 @@ function imprimirDocumentoDistribucion(usuarios) {
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { border: 1px solid #999; padding: 6px 8px; text-align: left; vertical-align: top; }
     th { background: #f0f0f0; }
-    tr:nth-child(even) td { background: #fafafa; }
+    tbody tr:nth-child(even) td { background: #fafafa; }
+    .totales { margin-top: 20px; page-break-inside: avoid; }
+    .totales h2 { font-size: 15px; margin: 0 0 6px; }
+    .totales table { width: auto; min-width: 240px; }
+    .totales td { font-size: 14px; }
+    .totales td.num { text-align: right; font-weight: bold; }
+    .totales tfoot td { border-top: 2px solid #333; font-weight: bold; }
     @media print { body { margin: 10mm; } }
   </style>
 </head>
@@ -260,6 +290,22 @@ function imprimirDocumentoDistribucion(usuarios) {
       ${filas}
     </tbody>
   </table>
+
+  <div class="totales">
+    <h2>Totales para cargar</h2>
+    <table>
+      <tbody>
+        ${filasTotales || '<tr><td colspan="2">Sin regalitos</td></tr>'}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td>Beneficiarios</td>
+          <td class="num">${usuarios.length}</td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+
   <script>
     window.onload = function () { window.print(); };
   </script>
