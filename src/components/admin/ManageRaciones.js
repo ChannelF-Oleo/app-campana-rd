@@ -74,13 +74,24 @@ function AsignarRacionModal({ user, onClose, onSave }) {
 
   const handleSave = async () => {
     setError("");
-    // Normalizar: descartar cantidades inválidas (< 1).
-    const limpias = lineas
+    // Normalizar: descartar cantidades inválidas (< 1) y tipos desconocidos,
+    // luego fusionar líneas del mismo tipo para que el documento de
+    // distribución muestre un total por tipo ("5 saco") y no líneas sueltas
+    // ("2 saco, 3 saco").
+    const porTipo = lineas
       .map((l) => ({
         tipo: l.tipo,
         cantidad: Math.max(1, parseInt(l.cantidad, 10) || 1),
       }))
-      .filter((l) => TIPOS_REGALO.includes(l.tipo));
+      .filter((l) => TIPOS_REGALO.includes(l.tipo))
+      .reduce((acc, l) => {
+        acc.set(l.tipo, (acc.get(l.tipo) || 0) + l.cantidad);
+        return acc;
+      }, new Map());
+    const limpias = TIPOS_REGALO.filter((t) => porTipo.has(t)).map((t) => ({
+      tipo: t,
+      cantidad: porTipo.get(t),
+    }));
 
     setLoadingSave(true);
     try {
@@ -410,7 +421,6 @@ function ManageRaciones() {
       );
     }
     setFilteredUsers(currentUsers);
-    setCurrentPage(1);
   }, [
     searchTerm,
     roleFilter,
@@ -420,6 +430,20 @@ function ManageRaciones() {
     fechaDesde,
     fechaHasta,
     allUsers,
+  ]);
+
+  // Volver a la página 1 solo cuando cambian los filtros, no cuando se guarda
+  // una ración (que muta allUsers): así asignar en la página 5 no salta a la 1.
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    searchTerm,
+    roleFilter,
+    zonaFilter,
+    sectorFilter,
+    subsectorFilter,
+    fechaDesde,
+    fechaHasta,
   ]);
 
   const handleGiftClick = (user) => {
@@ -443,7 +467,8 @@ function ManageRaciones() {
       handleCloseModal();
     } catch (error) {
       console.error("Error updating raciones:", error);
-      alert("Hubo un error al guardar la asignación.");
+      // El modal muestra el error en línea al re-lanzar; evitamos el alert
+      // duplicado para el mismo evento.
       throw error;
     }
   };
