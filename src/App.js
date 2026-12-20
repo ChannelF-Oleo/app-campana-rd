@@ -46,6 +46,7 @@ const ManageUsers = lazy(() => import("./components/admin/ManageUsers"));
 const ManageTeams = lazy(() => import("./components/admin/ManageTeams"));
 const CreateUser = lazy(() => import("./components/admin/CreateUser"));
 const Comandos = lazy(() => import("./components/admin/Comandos"));
+const ManageRaciones = lazy(() => import("./components/admin/ManageRaciones"));
 
 // --- LAYOUTS ---
 function PublicLayout() {
@@ -174,6 +175,7 @@ function AppRoutes() {
                 <Route path="/admin/crear-usuario" element={<CreateUser />} />
                 <Route path="/admin/equipos" element={<ManageTeams />} />
                 <Route path="/admin/comandos" element={<Comandos />} />
+                <Route path="/admin/raciones" element={<ManageRaciones />} />
               </>
             )}
           </Route>

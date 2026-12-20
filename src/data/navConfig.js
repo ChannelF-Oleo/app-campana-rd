@@ -1,7 +1,7 @@
 // src/data/navConfig.js
 // src/data/navConfig.js
 import {
-  FaHome, FaUserPlus, FaUsers, FaTasks, FaBullseye, FaLayerGroup, FaUser, FaTrophy
+  FaHome, FaUserPlus, FaUsers, FaTasks, FaBullseye, FaLayerGroup, FaUser, FaTrophy, FaGift
 } from 'react-icons/fa';
 import { ROL_ADMIN, ROL_LIDER, ROL_MULTIPLICADOR } from '../constants';
 
@@ -52,6 +52,12 @@ export const getVisibleNavItems = (user) => {
         label: 'Comandos',
         path: '/admin/comandos',
         icon: FaLayerGroup,
+      },
+      {
+        id: 'raciones',
+        label: 'Raciones',
+        path: '/admin/raciones',
+        icon: FaGift,
       },
       {
         id: 'ranking',
