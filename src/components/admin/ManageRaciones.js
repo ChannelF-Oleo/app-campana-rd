@@ -343,6 +343,7 @@ function ManageRaciones() {
   const [zonaFilter, setZonaFilter] = useState("todas");
   const [sectorFilter, setSectorFilter] = useState("todos");
   const [subsectorFilter, setSubsectorFilter] = useState("todos");
+  const [asignacionFilter, setAsignacionFilter] = useState("todos");
   const [fechaDesde, setFechaDesde] = useState("");
   const [fechaHasta, setFechaHasta] = useState("");
 
@@ -451,6 +452,12 @@ function ManageRaciones() {
         (user) => user.subsector === subsectorFilter
       );
     }
+    if (asignacionFilter !== "todos") {
+      const tieneRaciones = (user) => formatRaciones(user.raciones) !== "";
+      currentUsers = currentUsers.filter((user) =>
+        asignacionFilter === "con" ? tieneRaciones(user) : !tieneRaciones(user)
+      );
+    }
     if (fechaDesde || fechaHasta) {
       currentUsers = currentUsers.filter((user) =>
         enRangoFecha(user.fechaCreacion, fechaDesde, fechaHasta)
@@ -473,6 +480,7 @@ function ManageRaciones() {
     zonaFilter,
     sectorFilter,
     subsectorFilter,
+    asignacionFilter,
     fechaDesde,
     fechaHasta,
     allUsers,
@@ -488,6 +496,7 @@ function ManageRaciones() {
     zonaFilter,
     sectorFilter,
     subsectorFilter,
+    asignacionFilter,
     fechaDesde,
     fechaHasta,
   ]);
@@ -611,6 +620,15 @@ function ManageRaciones() {
               {sub}
             </option>
           ))}
+        </select>
+        <select
+          value={asignacionFilter}
+          onChange={(e) => setAsignacionFilter(e.target.value)}
+          className="role-filter-select"
+        >
+          <option value="todos">Todas las asignaciones</option>
+          <option value="con">Con asignación</option>
+          <option value="sin">Sin asignación</option>
         </select>
         <DateRangeFilter
           titulo="Creado"
